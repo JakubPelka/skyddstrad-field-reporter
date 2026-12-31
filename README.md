@@ -1,6 +1,6 @@
 # Skyddsvärda Träd (Fältrapportör för skyddsvärda träd)
 
-**Field tool for mapping and documenting veteran and ancient trees (*särskilt skyddsvärda träd*) — available as a native iOS app (`Skyddsvärda Träd`, `v0.1.0 build 5`) and a mobile-first web app (PWA), prepared for manual import into SLU Artportalen (`Projekt: Skyddsvärda träd`).**
+**Field tool for mapping and documenting veteran and ancient trees (*särskilt skyddsvärda träd*) — available as a native iOS app (`Skyddsvärda Träd`, `v0.1.0 build 6`) and a mobile-first web app (PWA), prepared for manual import into SLU Artportalen (`Projekt: Skyddsvärda träd`).**
 
 **Web app (PWA):** `https://jakubpelka.github.io/skyddstrad-field-reporter/`  
 **Native iOS app:** `ios/` (`Skyddsvärda Träd`, iOS 18+, SwiftUI + MapKit + Siri + hands-free voice dialogue).  
@@ -25,7 +25,13 @@ Yet many valuable trees across landscapes, pastures, parks, and forests remain u
 
 ## Features & Functions
 
-### Native iOS App (`ios/`, `v0.1.0 build 5`)
+### Native iOS App (`ios/`, `v0.1.0 build 6`)
+- **On-Device LiDAR Trunk Measurement Prototype (Issue #8 — LiDAR-equipped iPhones/iPads):**
+  - Launch directly from the `Stamomkrets` field (`LiDAR` button); non-LiDAR devices or denied camera permission fall back cleanly to manual tape input.
+  - Uses native ARKit scene depth + confidence + camera poses (`RSTLiDARCore`, 100% local on-device, zero cloud upload) with live world-registered point-cloud coverage overlay and a **mandatory live virtual cylinder & measurement ring** from the first valid provisional fit.
+  - Supports both **`Smalast ≤ 1,3 m`** (Naturvårdsverket veteran-tree protocol) and **`DBH 1,3 m`**, slices perpendicular to leaning stem axes, rejects shrubs/neighbouring stems, qualifies irregular cross-sections, and flags estimates near SST thresholds (`126 cm` / `314 cm`) for tape verification.
+  - **`Slutför`** immediately fills the editable `Stamomkrets` field without altering GPS/locality; **`Avbryt`** discards without overwriting.
+  - On-demand **2D transverse cross-section viewer** (solid measured arc vs dashed mathematically inferred arc + metric scale + pan/zoom), **interactive 3D point-cloud + cylinder + slice viewer**, and explicit uncompressed **LAS 1.2** export (actual measured points only, local metric frame, session-scoped temp cache swept on relaunch).
 - **Interactive Apple Maps (`MapKit`) + Public SLU Tree Layers:**
   - Standard & hybrid satellite map view.
   - Queries SLU's public ArcGIS FeatureServer (`itemId: 3e9aa2c4fe1243d0afb181b8db1de1a4`) for both **Layer 0 (`Artportalen`)** and **Layer 1 (`f.d. Trädportalen`)**, with offline fallback to sample data.
@@ -89,6 +95,9 @@ Yet many valuable trees across landscapes, pastures, parks, and forests remain u
 ```bash
 # Run Web PWA locally
 python3 -m http.server 8000
+
+# Run Stage A & C LiDAR geometry, slicing, LAS 1.2 & cache unit tests
+cd ios/Packages/RSTLiDARCore && swift test
 
 # Regenerate native iOS Xcode project (requires xcodegen)
 cd ios && xcodegen generate

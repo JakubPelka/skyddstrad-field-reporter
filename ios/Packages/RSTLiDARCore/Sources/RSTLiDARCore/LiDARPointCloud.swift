@@ -1,0 +1,115 @@
+import Foundation
+import simd
+
+/// Confidence level mirroring ARKit's `ARConfidenceLevel` without requiring ARKit on macOS tests.
+public enum DepthConfidence: UInt8, Codable, Sendable, Comparable {
+    case low = 0
+    case medium = 1
+    case high = 2
+
+    public static func < (lhs: DepthConfidence, rhs: DepthConfidence) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+}
+
+/// A single actual measured 3D return in the local ARKit metric world frame (meters, Y-up).
+/// Never fabricated from fitted models.
+public struct MeasuredPoint: Equatable, Sendable {
+    public var position: SIMD3<Float>
+    public var confidence: DepthConfidence
+    public var viewpointIndex: UInt16
+
+    public init(position: SIMD3<Float>, confidence: DepthConfidence = .high, viewpointIndex: UInt16 = 0) {
+        self.position = position
+        self.confidence = confidence
+        self.viewpointIndex = viewpointIndex
+    }
+}
+
+/// Spatial hash voxel accumulator that bounds memory and filters redundant points
+/// while tracking independent camera viewpoints (so stationary overlapping frames
+/// never inflate coverage or quality).
+public struct VoxelPointAccumulator: Sendable {
+    public let voxelSizeMeters: Float
+    public let maxPoints: Int
+
+    private struct VoxelKey: Hashable {
+        let x: Int32
+        let y: Int32
+        let z: Int32
+    }
+
+    private var voxels: [VoxelKey: MeasuredPoint] = [:]
+    private var viewpointPositions: [SIMD3<Float>] = []
+    private let minViewpointSeparationMeters: Float = 0.25
+
+    public init(voxelSizeMeters: Float = 0.015, maxPoints: Int = 55_000) {
+        self.voxelSizeMeters = max(0.005, voxelSizeMeters)
+        self.maxPoints = max(1_000, maxPoints)
+    }
+
+    public var pointCount: Int { voxels.count }
+    public var independentViewpointCount: Int { viewpointPositions.count }
+
+    /// Registers a camera pose and returns its independent viewpoint bucket index.
+    /// Stationary or nearly identical poses map to the same viewpoint index.
+    public mutating func registerViewpoint(cameraPosition: SIMD3<Float>) -> UInt16 {
+        for (idx, pos) in viewpointPositions.enumerated() {
+            if simd_distance(pos, cameraPosition) < minViewpointSeparationMeters {
+                return UInt16(min(idx, Int(UInt16.max)))
+            }
+        }
+        let nextIdx = viewpointPositions.count
+        viewpointPositions.append(cameraPosition)
+        return UInt16(min(nextIdx, Int(UInt16.max)))
+    }
+
+    /// Inserts measured points into the voxel grid, keeping higher-confidence returns
+    /// and respecting the strict memory cap without fabricating any geometry.
+    public mutating func append(_ batch: [MeasuredPoint]) {
+        let inv = 1.0 / voxelSizeMeters
+        for pt in batch {
+            guard pt.position.x.isFinite, pt.position.y.isFinite, pt.position.z.isFinite else { continue }
+            guard pt.confidence >= .medium else { continue }
+
+            let key = VoxelKey(
+                x: Int32(floor(pt.position.x * inv)),
+                y: Int32(floor(pt.position.y * inv)),
+                z: Int32(floor(pt.position.z * inv))
+            )
+
+            if let existing = voxels[key] {
+                if pt.confidence > existing.confidence {
+                    voxels[key] = pt
+                }
+            } else if voxels.count < maxPoints {
+                voxels[key] = pt
+            }
+        }
+    }
+
+    public mutating func reset() {
+        voxels.removeAll(keepingCapacity: false)
+        viewpointPositions.removeAll(keepingCapacity: false)
+    }
+
+    public func allMeasuredPoints() -> [MeasuredPoint] {
+        Array(voxels.values)
+    }
+
+    /// Returns a deterministic display-downsampled subset for smooth 60 fps live AR overlay
+    /// without altering the underlying measured cloud used for fitting or LAS export.
+    public func displayPoints(maxCount: Int = 10_000) -> [MeasuredPoint] {
+        let all = Array(voxels.values)
+        guard all.count > maxCount else { return all }
+        let strideStep = max(1, all.count / maxCount)
+        var out: [MeasuredPoint] = []
+        out.reserveCapacity(maxCount)
+        var i = 0
+        while i < all.count && out.count < maxCount {
+            out.append(all[i])
+            i += strideStep
+        }
+        return out
+    }
+}

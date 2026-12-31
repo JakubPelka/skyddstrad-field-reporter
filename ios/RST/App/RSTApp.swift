@@ -1,6 +1,8 @@
 import CoreLocation
 import MapKit
+import RSTLiDARCore
 import SwiftUI
+import UIKit
 
 @MainActor
 final class RSTViewModel: ObservableObject {
@@ -23,6 +25,7 @@ final class RSTViewModel: ObservableObject {
 
     @Published var selectedTab: Int = 0
     @Published var isGuidedVoicePresented: Bool = false
+    @Published var lastCompletedLiDARScan: CompletedLiDARScan?
     @Published var mapRegion = MKCoordinateRegion(
         center: CLLocationCoordinate2D(latitude: 56.7182, longitude: 13.1292),
         span: MKCoordinateSpan(latitudeDelta: 0.015, longitudeDelta: 0.015)
@@ -50,6 +53,7 @@ final class RSTViewModel: ObservableObject {
     let locationManager = RSTLocationManager()
     let voiceHelper = TreeVoiceHelper()
     let guidedVoiceSession = GuidedTreeVoiceSession()
+    let scanSessionCache = ScanSessionCache()
 
     var isPolish: Bool { speechLocaleIdentifier.hasPrefix("pl") }
 
@@ -200,6 +204,25 @@ final class RSTViewModel: ObservableObject {
         if let best = candidates.first,
            (autoSelectNearest || currentDraft.localName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
             currentDraft.localName = best.name
+        }
+    }
+
+    // MARK: - LiDAR Trunk Measurement Commit (Issue #8)
+
+    /// Commits a valid on-device LiDAR estimate directly into the editable `Stamomkrets` field
+    /// without altering GPS coordinates, locality, or unrelated export fields.
+    func applyLiDARScan(_ scan: CompletedLiDARScan) {
+        guard scan.fit.isValid, let cm = scan.fit.roundedCircumferenceCm else { return }
+        lastCompletedLiDARScan = scan
+        currentDraft.stemCircumferenceCm = cm
+
+        let hStr = scan.fit.actualMeasurementHeightMeters.map { String(format: "%.2f m", $0) } ?? "?"
+        let uncStr = scan.fit.uncertaintyCm.map { "±\(Int($0.rounded())) cm" } ?? ""
+        let note = "LiDAR: \(cm) cm \(uncStr) (\(scan.fit.heightMode.rawValue) @ \(hStr), \(scan.fit.quality.rawValue), \(Int(scan.fit.angularCoverageDegrees.rounded()))°)"
+        if currentDraft.privateComment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            currentDraft.privateComment = note
+        } else if !currentDraft.privateComment.contains("LiDAR:") {
+            currentDraft.privateComment += " | " + note
         }
     }
 
@@ -357,7 +380,12 @@ struct RSTApp: App {
                 model.selectedTab = 0
                 model.isGuidedVoicePresented = true
             }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.willTerminateNotification)) { _ in
+                Task { await model.scanSessionCache.clearAllTemporaryCaches() }
+            }
             .task {
+                // Sweep any orphaned temporary LiDAR scan caches left from an earlier crash/kill
+                await model.scanSessionCache.sweepOrphanedCachesOnLaunch()
                 RSTShortcuts.updateAppShortcutParameters()
                 model.locationManager.requestPermission()
                 await model.refreshDrafts()

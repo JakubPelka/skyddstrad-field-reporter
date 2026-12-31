@@ -6,11 +6,14 @@ options:
   knownRegions:
     - sv
     - en
+packages:
+  RSTLiDARCore:
+    path: Packages/RSTLiDARCore
 settings:
   base:
     SWIFT_VERSION: "6.0"
     MARKETING_VERSION: "0.1.0"
-    CURRENT_PROJECT_VERSION: 5
+    CURRENT_PROJECT_VERSION: 6
     DEVELOPMENT_TEAM: M556G8H97N
     CODE_SIGN_STYLE: Automatic
     ENABLE_DEBUG_DYLIB: NO
@@ -31,6 +34,7 @@ targets:
             INAlternativeAppNamePronunciationHint: R S T
         LSApplicationCategoryType: public.app-category.utilities
         NSLocationWhenInUseUsageDescription: RST använder GPS för att låsa positionen på skyddsvärda träd och föreslå närliggande Artportalen-lokaler.
+        NSCameraUsageDescription: Skyddsvärda Träd använder kameran och LiDAR-skannern lokalt på enheten för att uppskatta stamomkrets och diameter. Inga skanningar laddas upp.
         NSMicrophoneUsageDescription: RST använder mikrofonen när du trycker Diktera för att snabbt fylla i trädslag, stamomkrets och hålstadium.
         NSSpeechRecognitionUsageDescription: RST omvandlar röstanteckningar om skyddsvärda träd till formulärfält på svenska eller polska.
         UIApplicationSceneManifest:
@@ -50,6 +54,8 @@ targets:
         buildPhase: resources
       - path: ../data/existing-trees.sample.geojson
         buildPhase: resources
+    dependencies:
+      - package: RSTLiDARCore
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: se.perun.rst

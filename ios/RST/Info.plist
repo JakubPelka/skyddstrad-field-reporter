@@ -43,6 +43,8 @@
 	</array>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.utilities</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Skyddsvärda Träd använder kameran och LiDAR-skannern lokalt på enheten för att uppskatta stamomkrets och diameter. Inga skanningar laddas upp.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>RST använder GPS för att låsa positionen på skyddsvärda träd och föreslå närliggande Artportalen-lokaler.</string>
 	<key>NSMicrophoneUsageDescription</key>

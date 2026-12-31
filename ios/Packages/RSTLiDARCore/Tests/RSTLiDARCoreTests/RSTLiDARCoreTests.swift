@@ -1,0 +1,360 @@
+import XCTest
+import simd
+@testable import RSTLiDARCore
+
+final class RSTLiDARCoreTests: XCTestCase {
+
+    // MARK: - Deterministic Synthetic Cloud Generator
+
+    private func makeGroundPoints(
+        centerXZ: SIMD2<Float> = SIMD2(0, -2.5),
+        groundY: Float = 0.0,
+        radius: Float = 2.0,
+        step: Float = 0.14
+    ) -> [MeasuredPoint] {
+        var pts: [MeasuredPoint] = []
+        var x = -radius
+        while x <= radius {
+            var z = -radius
+            while z <= radius {
+                if hypot(x, z) <= radius {
+                    pts.append(MeasuredPoint(
+                        position: SIMD3(centerXZ.x + x, groundY, centerXZ.y + z),
+                        confidence: .high,
+                        viewpointIndex: 0
+                    ))
+                }
+                z += step
+            }
+            x += step
+        }
+        return pts
+    }
+
+    private func makeCylinderPoints(
+        base: SIMD3<Float>,
+        axis: SIMD3<Float> = SIMD3(0, 1, 0),
+        radiusAtHeight: (Double) -> Double,
+        heightRange: ClosedRange<Double> = 0.25...2.0,
+        heightStep: Double = 0.025,
+        angleRangeDeg: ClosedRange<Double> = 0...360,
+        angleStepDeg: Double = 5.0,
+        radialNoise: (Double, Double) -> Double = { _, _ in 0.0 },
+        viewpointCount: Int = 4
+    ) -> [MeasuredPoint] {
+        let ax = simd_normalize(axis)
+        let ref = abs(ax.x) < 0.8 ? SIMD3<Float>(1, 0, 0) : SIMD3<Float>(0, 0, 1)
+        let u = simd_normalize(simd_cross(ref, ax))
+        let v = simd_normalize(simd_cross(ax, u))
+
+        var pts: [MeasuredPoint] = []
+        var h = heightRange.lowerBound
+        while h <= heightRange.upperBound {
+            let baseR = radiusAtHeight(h)
+            var deg = angleRangeDeg.lowerBound
+            while deg < angleRangeDeg.upperBound {
+                let rad = deg * .pi / 180.0
+                let r = baseR + radialNoise(h, rad)
+                let offset = u * Float(cos(rad) * r) + v * Float(sin(rad) * r)
+                let pos = base + ax * Float(h) + offset
+                let frac = (deg - angleRangeDeg.lowerBound) / max(1.0, angleRangeDeg.upperBound - angleRangeDeg.lowerBound)
+                let vp = UInt16(min(max(0, Int(frac * Double(viewpointCount))), max(0, viewpointCount - 1)))
+                pts.append(MeasuredPoint(position: pos, confidence: .high, viewpointIndex: vp))
+                deg += angleStepDeg
+            }
+            h += heightStep
+        }
+        return pts
+    }
+
+    // MARK: - Stage A: Geometry, Slicing, Tilted Stems, Veteran Protocol & Clutter Rejection
+
+    func testFullCylinderDBHAccuracyAnd2D3DAlignment() throws {
+        let base = SIMD3<Float>(0, 0, -2.5)
+        let trueRadius = 0.55 // Ø 110 cm, circumference 345.58 cm
+        var cloud = makeGroundPoints(centerXZ: SIMD2(0, -2.5))
+        cloud += makeCylinderPoints(base: base, radiusAtHeight: { _ in trueRadius }, viewpointCount: 6)
+
+        let fit = TrunkFittingEngine.fit(
+            points: cloud,
+            targetRayOrigin: SIMD3(0, 1.3, 0),
+            targetRayDirection: SIMD3(0, 0, -1),
+            heightMode: .dbh130cm
+        )
+
+        XCTAssertTrue(fit.isValid)
+        XCTAssertEqual(fit.quality, .high)
+        XCTAssertEqual(try XCTUnwrap(fit.diameterCm), 110.0, accuracy: 1.5)
+        XCTAssertEqual(try XCTUnwrap(fit.circumferenceCm), 345.58, accuracy: 4.5)
+        XCTAssertEqual(try XCTUnwrap(fit.actualMeasurementHeightMeters), 1.30, accuracy: 0.02)
+        XCTAssertGreaterThanOrEqual(fit.angularCoverageDegrees, 330.0)
+        XCTAssertFalse(fit.isIrregularCrossSection)
+
+        let slice = try XCTUnwrap(fit.slice)
+        XCTAssertEqual(slice.measurementHeightMeters, try XCTUnwrap(fit.actualMeasurementHeightMeters), accuracy: 0.001)
+        XCTAssertFalse(slice.measuredArcs.isEmpty)
+        XCTAssertTrue(slice.inferredArcs.isEmpty)
+    }
+
+    func testPartialArcSeparatesMeasuredAndInferredArcsHonestly() throws {
+        let base = SIMD3<Float>(0, 0, -2.2)
+        let trueRadius = 0.42 // Ø 84 cm, circ 263.89 cm
+        var cloud = makeGroundPoints(centerXZ: SIMD2(0, -2.2))
+        // Only 125° visible (single-side / slow sweep around front)
+        cloud += makeCylinderPoints(
+            base: base,
+            radiusAtHeight: { _ in trueRadius },
+            angleRangeDeg: 20...145,
+            viewpointCount: 3
+        )
+
+        let fit = TrunkFittingEngine.fit(
+            points: cloud,
+            targetRayOrigin: SIMD3(0, 1.2, 0),
+            targetRayDirection: SIMD3(0, 0, -1),
+            heightMode: .dbh130cm
+        )
+
+        XCTAssertTrue(fit.isValid)
+        XCTAssertTrue(fit.quality == .provisional || fit.quality == .good)
+        XCTAssertEqual(try XCTUnwrap(fit.diameterCm), 84.0, accuracy: 3.0)
+        XCTAssertEqual(try XCTUnwrap(fit.circumferenceCm), 263.89, accuracy: 9.0)
+
+        let slice = try XCTUnwrap(fit.slice)
+        // Must clearly separate measured arc (~125°) from inferred rear arc (~235°)
+        XCTAssertGreaterThanOrEqual(slice.angularCoverageDegrees, 100.0)
+        XCTAssertLessThanOrEqual(slice.angularCoverageDegrees, 150.0)
+        XCTAssertFalse(slice.measuredArcs.isEmpty)
+        XCTAssertFalse(slice.inferredArcs.isEmpty)
+        // Observed arc perimeter must be clearly smaller than full circular model circumference!
+        XCTAssertLessThan(try XCTUnwrap(fit.observedArcLengthCm), try XCTUnwrap(fit.circumferenceCm) * 0.6)
+    }
+
+    func testTiltedLeaningStemSlicesPerpendicularToStemAxis() throws {
+        let tiltDeg = 18.0
+        let tiltRad = Float(tiltDeg * .pi / 180.0)
+        let tiltedAxis = simd_normalize(SIMD3<Float>(sin(tiltRad), cos(tiltRad), 0))
+        let base = SIMD3<Float>(0, 0, -2.4)
+        let trueRadius = 0.40 // Ø 80 cm, circ 251.33 cm
+
+        var cloud = makeGroundPoints(centerXZ: SIMD2(0, -2.4))
+        cloud += makeCylinderPoints(
+            base: base,
+            axis: tiltedAxis,
+            radiusAtHeight: { _ in trueRadius },
+            angleRangeDeg: 0...360,
+            viewpointCount: 5
+        )
+
+        let fit = TrunkFittingEngine.fit(
+            points: cloud,
+            targetRayOrigin: SIMD3(0.3, 1.1, 0),
+            targetRayDirection: SIMD3(0, 0, -1),
+            heightMode: .dbh130cm
+        )
+
+        XCTAssertTrue(fit.isValid)
+        XCTAssertEqual(try XCTUnwrap(fit.stemTiltDegrees), tiltDeg, accuracy: 3.5)
+        XCTAssertEqual(try XCTUnwrap(fit.diameterCm), 80.0, accuracy: 2.0)
+        XCTAssertEqual(try XCTUnwrap(fit.circumferenceCm), 251.33, accuracy: 6.0)
+    }
+
+    func testNarrowestSectionUpTo130cmFindsWaistBelowForkAndAboveButtress() throws {
+        let base = SIMD3<Float>(0, 0, -2.5)
+        // Flared buttress at 0.5m (R=0.70m), narrow waist at 0.90m (R=0.45m -> circ 282.7cm), widening at 1.3m (R=0.60m -> circ 377.0cm)
+        let profile: (Double) -> Double = { h in
+            if h < 0.70 { return 0.70 }
+            if h <= 1.05 { return 0.45 }
+            return 0.60
+        }
+        var cloud = makeGroundPoints(centerXZ: SIMD2(0, -2.5))
+        cloud += makeCylinderPoints(base: base, radiusAtHeight: profile, viewpointCount: 5)
+
+        let narrowFit = TrunkFittingEngine.fit(
+            points: cloud,
+            targetRayOrigin: SIMD3(0, 1.1, 0),
+            targetRayDirection: SIMD3(0, 0, -1),
+            heightMode: .narrowestUpTo130cm
+        )
+        let dbhFit = TrunkFittingEngine.fit(
+            points: cloud,
+            targetRayOrigin: SIMD3(0, 1.1, 0),
+            targetRayDirection: SIMD3(0, 0, -1),
+            heightMode: .dbh130cm
+        )
+
+        XCTAssertTrue(narrowFit.isValid)
+        XCTAssertTrue(dbhFit.isValid)
+        XCTAssertLessThan(try XCTUnwrap(narrowFit.actualMeasurementHeightMeters), 1.15)
+        XCTAssertEqual(try XCTUnwrap(narrowFit.diameterCm), 90.0, accuracy: 3.0)
+        XCTAssertEqual(try XCTUnwrap(dbhFit.diameterCm), 120.0, accuracy: 3.0)
+    }
+
+    func testClutteredStemWithShrubAndNeighbouringTrunkSelectsAimedTarget() throws {
+        // Target trunk at (0, 0, -2.6), R = 0.50 m (Ø 100 cm)
+        var cloud = makeGroundPoints(centerXZ: SIMD2(0, -2.6), radius: 2.5)
+        cloud += makeCylinderPoints(base: SIMD3(0, 0, -2.6), radiusAtHeight: { _ in 0.50 }, viewpointCount: 5)
+
+        // Competing neighbouring thinner stem at (+1.45, 0, -2.2), R = 0.20 m (closer to camera!)
+        cloud += makeCylinderPoints(base: SIMD3(1.45, 0, -2.2), radiusAtHeight: { _ in 0.20 }, viewpointCount: 4)
+
+        // Low shrub clutter in front of target (height 0.25..0.60 m, random scatter)
+        for i in 0..<80 {
+            let fx = Float((i % 9) - 4) * 0.08
+            let fy = 0.25 + Float((i / 9) % 5) * 0.07
+            let fz = -1.6 + Float(i % 4) * 0.06
+            cloud.append(MeasuredPoint(position: SIMD3(fx, fy, fz), confidence: .medium, viewpointIndex: 0))
+        }
+
+        let fit = TrunkFittingEngine.fit(
+            points: cloud,
+            targetRayOrigin: SIMD3(0, 1.3, 0),
+            targetRayDirection: SIMD3(0, 0, -1),
+            heightMode: .dbh130cm
+        )
+
+        XCTAssertTrue(fit.isValid)
+        // Must measure the aimed 100 cm trunk, NOT the 40 cm neighbouring stem!
+        XCTAssertEqual(try XCTUnwrap(fit.diameterCm), 100.0, accuracy: 3.0)
+    }
+
+    func testMissingGroundAndInsufficientArcAreRejectedHonestly() {
+        // 1. Missing ground -> rejected with .includeGroundBase
+        let noGroundCloud = makeCylinderPoints(
+            base: SIMD3(0, 0, -2.2),
+            radiusAtHeight: { _ in 0.45 },
+            heightRange: 1.0...1.6,
+            viewpointCount: 4
+        )
+        let noGroundFit = TrunkFittingEngine.fit(
+            points: noGroundCloud,
+            targetRayOrigin: SIMD3(0, 1.3, 0),
+            targetRayDirection: SIMD3(0, 0, -1)
+        )
+        XCTAssertFalse(noGroundFit.isValid)
+        XCTAssertEqual(noGroundFit.quality, .insufficient)
+        XCTAssertEqual(noGroundFit.guidance, .includeGroundBase)
+
+        // 2. Tiny 25° arc -> rejected as .insufficient
+        var tinyArc = makeGroundPoints(centerXZ: SIMD2(0, -2.2))
+        tinyArc += makeCylinderPoints(
+            base: SIMD3(0, 0, -2.2),
+            radiusAtHeight: { _ in 0.50 },
+            angleRangeDeg: 80...105,
+            viewpointCount: 1
+        )
+        let tinyFit = TrunkFittingEngine.fit(
+            points: tinyArc,
+            targetRayOrigin: SIMD3(0, 1.2, 0),
+            targetRayDirection: SIMD3(0, 0, -1),
+            heightMode: .dbh130cm
+        )
+        XCTAssertFalse(tinyFit.isValid)
+        XCTAssertEqual(tinyFit.quality, .insufficient)
+    }
+
+    func testIrregularStemQualificationAndSSTThresholdWarning() throws {
+        // Trunk right near 314 cm giant-tree threshold (R = 0.50 m -> 314.16 cm) with fluted irregularity
+        var cloud = makeGroundPoints(centerXZ: SIMD2(0, -2.5))
+        cloud += makeCylinderPoints(
+            base: SIMD3(0, 0, -2.5),
+            radiusAtHeight: { _ in 0.50 },
+            radialNoise: { _, rad in 0.045 * sin(3.0 * rad) }, // fluted 3-lobed bark
+            viewpointCount: 5
+        )
+
+        let fit = TrunkFittingEngine.fit(
+            points: cloud,
+            targetRayOrigin: SIMD3(0, 1.3, 0),
+            targetRayDirection: SIMD3(0, 0, -1),
+            heightMode: .dbh130cm
+        )
+
+        XCTAssertTrue(fit.isValid)
+        XCTAssertTrue(fit.isIrregularCrossSection)
+        XCTAssertNotNil(fit.irregularityNote)
+        XCTAssertNotNil(fit.sstThresholdWarning)
+        XCTAssertTrue(fit.sstThresholdWarning?.contains("314") == true)
+    }
+
+    func testVoxelAccumulatorRejectsLowConfidenceAndDeduplicatesStationaryViewpoints() {
+        var acc = VoxelPointAccumulator(voxelSizeMeters: 0.02, maxPoints: 1000)
+        let vp0 = acc.registerViewpoint(cameraPosition: SIMD3(0, 1.3, 0))
+        let vp0Duplicate = acc.registerViewpoint(cameraPosition: SIMD3(0.05, 1.31, -0.04))
+        let vp1 = acc.registerViewpoint(cameraPosition: SIMD3(0.8, 1.3, -0.2))
+
+        XCTAssertEqual(vp0, vp0Duplicate)
+        XCTAssertNotEqual(vp0, vp1)
+        XCTAssertEqual(acc.independentViewpointCount, 2)
+
+        acc.append([
+            MeasuredPoint(position: SIMD3(0.1, 1.0, -1.995), confidence: .low, viewpointIndex: vp0),
+            MeasuredPoint(position: SIMD3(0.1, 1.0, -1.995), confidence: .medium, viewpointIndex: vp0),
+            MeasuredPoint(position: SIMD3(0.105, 1.005, -1.990), confidence: .high, viewpointIndex: vp1)
+        ])
+        XCTAssertEqual(acc.pointCount, 1)
+        XCTAssertEqual(acc.allMeasuredPoints().first?.confidence, .high)
+    }
+
+    // MARK: - Stage C: Uncompressed LAS 1.2 Round-Trip & Session Cache Lifecycle
+
+    func testLAS12WriterRoundTripPreservesExactCountAndMillimeterCoordinates() throws {
+        let measured = [
+            MeasuredPoint(position: SIMD3(0.123, 1.456, -2.789), confidence: .high, viewpointIndex: 0),
+            MeasuredPoint(position: SIMD3(-1.250, 0.012, -3.401), confidence: .medium, viewpointIndex: 1),
+            MeasuredPoint(position: SIMD3(2.999, 2.100, -1.005), confidence: .high, viewpointIndex: 2)
+        ]
+
+        let lasData = try LASWriter.encode(points: measured)
+        XCTAssertEqual(lasData.count, LASWriter.headerSize + measured.count * LASWriter.pointRecordLength)
+
+        let parsed = try LASReader.decode(lasData)
+        XCTAssertEqual(parsed.versionMajor, 1)
+        XCTAssertEqual(parsed.versionMinor, 2)
+        XCTAssertEqual(parsed.pointFormat, 0)
+        XCTAssertEqual(parsed.pointRecordLength, 20)
+        XCTAssertEqual(parsed.declaredPointCount, measured.count)
+        XCTAssertEqual(parsed.points.count, measured.count)
+
+        for (src, dst) in zip(measured, parsed.points) {
+            XCTAssertEqual(dst.x, Double(src.position.x), accuracy: 0.0011)
+            XCTAssertEqual(dst.y, Double(src.position.y), accuracy: 0.0011)
+            XCTAssertEqual(dst.z, Double(src.position.z), accuracy: 0.0011)
+        }
+    }
+
+    func testSessionCacheSweepsOrphanedCachesWhilePreservingUserExportedLAS() async throws {
+        let tempBase = FileManager.default.temporaryDirectory.appendingPathComponent("rst-lidar-cache-test-\(UUID().uuidString)")
+        let userExportDir = FileManager.default.temporaryDirectory.appendingPathComponent("rst-user-export-\(UUID().uuidString)")
+        defer {
+            try? FileManager.default.removeItem(at: tempBase)
+            try? FileManager.default.removeItem(at: userExportDir)
+        }
+        try FileManager.default.createDirectory(at: userExportDir, withIntermediateDirectories: true)
+
+        let pts = [MeasuredPoint(position: SIMD3(0.5, 1.3, -2.0), confidence: .high, viewpointIndex: 0)]
+
+        // Previous crashed session left working cache behind
+        let crashedSession = ScanSessionCache(baseDirectory: tempBase, sessionID: UUID())
+        let orphanLAS = try await crashedSession.writeWorkingLAS(points: pts, filename: "orphan.las")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: orphanLAS.path))
+
+        // User explicitly exported a LAS file to their own directory
+        let userExportURL = userExportDir.appendingPathComponent("oak_scan.las")
+        try FileManager.default.copyItem(at: orphanLAS, to: userExportURL)
+
+        // New app launch sweeps orphaned temp caches
+        let newSession = ScanSessionCache(baseDirectory: tempBase, sessionID: UUID())
+        let activeLAS = try await newSession.writeWorkingLAS(points: pts, filename: "active.las")
+        await newSession.sweepOrphanedCachesOnLaunch()
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: orphanLAS.path), "Orphaned temp scan cache must be swept on launch")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: activeLAS.path), "Active session cache stays intact")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: userExportURL.path), "User-exported LAS must survive cleanup")
+
+        // Cancelled / closed session clears active temp cache without touching user export
+        await newSession.clearCurrentSession()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: activeLAS.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: userExportURL.path))
+    }
+}

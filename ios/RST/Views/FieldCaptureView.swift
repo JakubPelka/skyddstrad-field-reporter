@@ -12,6 +12,9 @@ struct FieldCaptureView: View {
     @State private var selectedExistingTree: ExistingTreeRecord?
     @State private var showTaxonPicker = false
     @State private var showExtraAttributes = false
+    @State private var showLiDARScanner = false
+    @State private var showLastScan2D = false
+    @State private var showLastScan3D = false
 
     private var lockedCoordinate: CLLocationCoordinate2D? {
         guard let lat = model.currentDraft.latitude, let lon = model.currentDraft.longitude else { return nil }
@@ -71,6 +74,33 @@ struct FieldCaptureView: View {
                 TaxonPickerSheet(taxa: model.taxa, currentSpecies: model.currentDraft.species) { chosen in
                     model.currentDraft.species = chosen.artnamn
                     model.currentDraft.scientificName = chosen.scientificName
+                }
+            }
+            .fullScreenCover(isPresented: $showLiDARScanner) {
+                LiDARScannerView(
+                    sessionCache: model.scanSessionCache,
+                    onCommitCircumference: { scan in
+                        model.applyLiDARScan(scan)
+                        showLiDARScanner = false
+                    },
+                    onCancel: {
+                        showLiDARScanner = false
+                    }
+                )
+            }
+            .sheet(isPresented: $showLastScan2D) {
+                if let scan = model.lastCompletedLiDARScan {
+                    CrossSection2DView(scan: scan, sessionCache: model.scanSessionCache) {
+                        showLastScan2D = false
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                            showLastScan3D = true
+                        }
+                    }
+                }
+            }
+            .sheet(isPresented: $showLastScan3D) {
+                if let scan = model.lastCompletedLiDARScan {
+                    PointCloud3DView(scan: scan, sessionCache: model.scanSessionCache)
                 }
             }
             .onAppear {
@@ -381,26 +411,77 @@ struct FieldCaptureView: View {
                 }
             }
 
-            // Date & Stem Circumference & Vitality
+            // Stem Circumference (with on-device LiDAR measurement button!) & Vitality
+            let isTreeMissing = (model.currentDraft.treeStatus == "Träd saknas")
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Stamomkrets (cm) *").font(.caption.weight(.semibold))
-                    TextField("t.ex. 340", value: $model.currentDraft.stemCircumferenceCm, format: .number)
-                        .keyboardType(.numberPad)
-                        .textFieldStyle(.roundedBorder)
+                    Text(isTreeMissing ? "Stamomkrets (valfri)" : "Stamomkrets (cm) *")
+                        .font(.caption.weight(.semibold))
+                    HStack(spacing: 6) {
+                        TextField("t.ex. 340", value: $model.currentDraft.stemCircumferenceCm, format: .number)
+                            .keyboardType(.numberPad)
+                            .textFieldStyle(.roundedBorder)
+                        Button {
+                            showLiDARScanner = true
+                        } label: {
+                            Label("LiDAR", systemImage: "viewfinder")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(Color(red: 0.13, green: 0.42, blue: 0.27))
+                        .disabled(isTreeMissing)
+                        .accessibilityLabel("Mät stamomkrets med LiDAR")
+                    }
                 }
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Vitalitet (%) *").font(.caption.weight(.semibold))
+                    Text(isTreeMissing || model.currentDraft.treeStatus != "Levande" ? "Vitalitet (valfri)" : "Vitalitet (%) *")
+                        .font(.caption.weight(.semibold))
                     TextField("0–100", value: $model.currentDraft.vitalityPercent, format: .number)
                         .keyboardType(.numberPad)
                         .textFieldStyle(.roundedBorder)
+                        .disabled(isTreeMissing)
                 }
+                .frame(width: 96)
+            }
+
+            // Optional on-demand review strip for the last completed LiDAR scan
+            if let lastScan = model.lastCompletedLiDARScan, let circ = lastScan.fit.roundedCircumferenceCm {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "viewfinder.circle.fill")
+                            .foregroundStyle(Color.accentColor)
+                        Text("Senaste LiDAR: \(circ) cm" + (lastScan.fit.uncertaintyCm.map { " ±\(Int($0.rounded())) cm" } ?? "") + " · \(lastScan.fit.quality.rawValue)")
+                            .font(.caption2.weight(.semibold))
+                        Spacer()
+                        Button("2D Snitt") { showLastScan2D = true }
+                            .font(.caption2.weight(.semibold))
+                        Button("3D") { showLastScan3D = true }
+                            .font(.caption2.weight(.semibold))
+                    }
+                    if let sstWarn = lastScan.fit.sstThresholdWarning {
+                        Text(sstWarn)
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    }
+                    if let irreg = lastScan.fit.irregularityNote {
+                        Text(irreg)
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    }
+                }
+                .padding(8)
+                .background(Color.accentColor.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
             }
 
             // Core Pickers from form-values.json
             pickerRow(title: "Trädstatus *", selection: $model.currentDraft.treeStatus, options: model.formValues.treeStatus.map(\.value))
-            pickerRow(title: "Hålstadium *", selection: $model.currentDraft.hollowStage, options: model.formValues.hollowStage.map(\.value))
-            pickerRow(title: "Åtgärdsbehov *", selection: $model.currentDraft.managementNeed, options: model.formValues.managementNeed.map(\.value))
+            if isTreeMissing {
+                Text("Träd saknas – stamomkrets, vitalitet, hålstadium och åtgärdsbehov behöver inte anges.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            pickerRow(title: isTreeMissing ? "Hålstadium (valfri)" : "Hålstadium *", selection: $model.currentDraft.hollowStage, options: model.formValues.hollowStage.map(\.value))
+            pickerRow(title: isTreeMissing ? "Åtgärdsbehov (valfri)" : "Åtgärdsbehov *", selection: $model.currentDraft.managementNeed, options: model.formValues.managementNeed.map(\.value))
 
             VStack(alignment: .leading, spacing: 4) {
                 Text("Observationsdatum *").font(.caption.weight(.semibold))

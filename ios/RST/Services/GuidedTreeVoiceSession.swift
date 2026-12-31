@@ -234,8 +234,14 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
             currentStep = .treeStatus
             await askCurrentStep()
         case .treeStatus:
-            // Only ask vitality for living trees!
-            if draft.treeStatus == "Levande" {
+            // Issue #7: if "Träd saknas", skip vitality, hollowStage and managementNeed completely!
+            if draft.treeStatus == "Träd saknas" {
+                draft.stemCircumferenceCm = nil
+                draft.vitalityPercent = nil
+                draft.hollowStage = ""
+                draft.managementNeed = ""
+                currentStep = .comment
+            } else if draft.treeStatus == "Levande" {
                 currentStep = .vitality
             } else {
                 draft.vitalityPercent = nil

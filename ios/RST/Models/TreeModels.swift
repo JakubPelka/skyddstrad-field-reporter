@@ -413,13 +413,21 @@ public struct TreeDraft: Identifiable, Codable, Equatable, Sendable {
     }
 
     public var sstEvaluation: SSTEvaluation {
-        SSTValidation.evaluate(
+        if treeStatus == "Träd saknas" {
+            return SSTEvaluation(
+                passes: true,
+                criterion: "Träd saknas",
+                message: "Träd saknas – stamomkrets, vitalitet, hålstadium och åtgärdsbehov krävs ej."
+            )
+        }
+        return SSTValidation.evaluate(
             stemCircumferenceCm: stemCircumferenceCm.map(Double.init),
             hollowStage: hollowStage
         )
     }
 
-    /// Core required fields per `skyddstrad-field-reporter` specification.
+    /// Core required fields per `skyddstrad-field-reporter` specification (and Issue #7:
+    /// when `treeStatus == "Träd saknas"`, circumference/vitality/hollow/management are optional).
     public var missingCoreFields: [String] {
         var missing: [String] = []
         if species.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { missing.append("Artnamn") }
@@ -427,8 +435,13 @@ public struct TreeDraft: Identifiable, Codable, Equatable, Sendable {
         if localName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { missing.append("Lokalnamn") }
         if latitude == nil || longitude == nil { missing.append("Position (GPS/karta)") }
         if coordinateAccuracyMeters == nil { missing.append("Noggrannhet") }
-        if stemCircumferenceCm == nil { missing.append("Stamomkrets (cm)") }
         if treeStatus.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { missing.append("Trädstatus") }
+
+        guard treeStatus != "Träd saknas" else {
+            return missing
+        }
+
+        if stemCircumferenceCm == nil { missing.append("Stamomkrets (cm)") }
         if treeStatus == "Levande" && vitalityPercent == nil { missing.append("Vitalitet (%)") }
         if hollowStage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { missing.append("Hålstadium") }
         if managementNeed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { missing.append("Åtgärdsbehov") }

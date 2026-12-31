@@ -1,0 +1,335 @@
+import ARKit
+import RSTLiDARCore
+import SceneKit
+import SwiftUI
+
+struct LiDARScannerView: View {
+    @StateObject private var controller = LiDARScannerController()
+    let sessionCache: ScanSessionCache
+    let onCommitCircumference: (CompletedLiDARScan) -> Void
+    let onCancel: () -> Void
+
+    @State private var reviewScan: CompletedLiDARScan?
+    @State private var show2DReview = false
+    @State private var show3DReview = false
+
+    var body: some View {
+        ZStack {
+            if !controller.isLiDARSupported {
+                unsupportedDeviceView
+            } else if controller.cameraPermissionDenied {
+                cameraDeniedView
+            } else {
+                ARLiDARContainerView(controller: controller)
+                    .ignoresSafeArea()
+
+                // Subtle center aim reticle
+                reticleOverlay
+
+                // HUD controls
+                VStack(spacing: 10) {
+                    topBar
+                    if let warning = controller.trackingWarning {
+                        hudBanner(warning, icon: "exclamationmark.triangle.fill", color: .orange)
+                    }
+                    Spacer()
+                    liveMeasurementCard
+                    bottomActionBar
+                }
+                .padding(.horizontal, 14)
+                .padding(.top, 10)
+                .padding(.bottom, 16)
+            }
+        }
+        .onDisappear {
+            controller.stopAndReleaseResources()
+        }
+        .sheet(isPresented: $show2DReview) {
+            if let scan = reviewScan {
+                CrossSection2DView(scan: scan, sessionCache: sessionCache, onOpen3D: {
+                    show2DReview = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                        show3DReview = true
+                    }
+                })
+            }
+        }
+        .sheet(isPresented: $show3DReview) {
+            if let scan = reviewScan {
+                PointCloud3DView(scan: scan, sessionCache: sessionCache)
+            }
+        }
+    }
+
+    // MARK: - HUD Components
+
+    private var reticleOverlay: some View {
+        ZStack {
+            Circle()
+                .stroke(Color.white.opacity(0.75), lineWidth: 1.5)
+                .frame(width: 44, height: 44)
+            Circle()
+                .fill(controller.currentFit.isValid ? Color.green : Color.white)
+                .frame(width: 6, height: 6)
+        }
+        .allowsHitTesting(false)
+    }
+
+    private var topBar: some View {
+        HStack(spacing: 8) {
+            Button {
+                controller.stopAndReleaseResources()
+                onCancel()
+            } label: {
+                Text("Avbryt")
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(.ultraThinMaterial, in: Capsule())
+            }
+            .foregroundStyle(.white)
+
+            Picker("Mäthöjd", selection: $controller.heightMode) {
+                ForEach(MeasurementHeightMode.allCases) { mode in
+                    Text(mode.rawValue).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 9))
+
+            Button {
+                controller.resetScan()
+            } label: {
+                Image(systemName: "arrow.counterclockwise")
+                    .font(.subheadline.weight(.semibold))
+                    .padding(8)
+                    .background(.ultraThinMaterial, in: Circle())
+            }
+            .foregroundStyle(.white)
+            .accessibilityLabel("Börja om skanning")
+        }
+    }
+
+    private var liveMeasurementCard: some View {
+        let fit = controller.currentFit
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label(fit.quality.rawValue, systemImage: qualityIcon(fit.quality))
+                    .font(.caption.weight(.bold))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3)
+                    .background(qualityColor(fit.quality).opacity(0.22), in: Capsule())
+                    .foregroundStyle(qualityColor(fit.quality))
+
+                Spacer()
+
+                Text(String(format: "%.1fs · %d pkt · %d vyer", controller.elapsedSeconds, controller.pointCount, controller.viewpointCount))
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
+            }
+
+            if fit.isValid, let circ = fit.circumferenceCm, let diam = fit.diameterCm {
+                HStack(alignment: .firstTextBaseline, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Stamomkrets (modell)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        HStack(alignment: .firstTextBaseline, spacing: 4) {
+                            Text("\(Int(circ.rounded())) cm")
+                                .font(.system(size: 32, weight: .bold, design: .rounded))
+                            if let unc = fit.uncertaintyCm {
+                                Text("±\(Int(unc.rounded())) cm")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    Spacer()
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Text("Ø \(Int(diam.rounded())) cm")
+                            .font(.headline.monospacedDigit())
+                        if let h = fit.actualMeasurementHeightMeters {
+                            Text(String(format: "Höjd %.2f m · %.0f°", h, fit.angularCoverageDegrees))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
+                if let sstWarn = fit.sstThresholdWarning {
+                    Text(sstWarn)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.orange)
+                }
+                if let irreg = fit.irregularityNote {
+                    Text(irreg)
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                }
+            }
+
+            Text(fit.guidance.swedishMessage)
+                .font(.caption)
+                .foregroundStyle(.primary)
+
+            // Coverage legend
+            HStack(spacing: 12) {
+                legendDot(color: .green, label: "Skannad yta")
+                legendDot(color: .cyan, label: "Virtuell cylinder")
+                legendDot(color: .yellow, label: "Mätring")
+            }
+            .font(.system(size: 10))
+            .foregroundStyle(.secondary)
+        }
+        .padding(14)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+
+    private var bottomActionBar: some View {
+        HStack(spacing: 10) {
+            Button {
+                Task {
+                    reviewScan = await controller.snapshotCompletedScan()
+                    show2DReview = true
+                }
+            } label: {
+                Label("2D Snitt", systemImage: "circle.dashed")
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.vertical, 6)
+            }
+            .buttonStyle(.bordered)
+            .tint(.white)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10))
+            .disabled(controller.currentFit.slice == nil)
+
+            Button {
+                Task {
+                    reviewScan = await controller.snapshotCompletedScan()
+                    show3DReview = true
+                }
+            } label: {
+                Label("3D", systemImage: "cube.transparent")
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.vertical, 6)
+            }
+            .buttonStyle(.bordered)
+            .tint(.white)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10))
+            .disabled(controller.pointCount < 50)
+
+            Button {
+                Task {
+                    let completed = await controller.snapshotCompletedScan()
+                    controller.stopAndReleaseResources()
+                    UINotificationFeedbackGenerator().notificationOccurred(.success)
+                    onCommitCircumference(completed)
+                }
+            } label: {
+                Label("Slutför", systemImage: "checkmark.circle.fill")
+                    .font(.headline)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(Color(red: 0.13, green: 0.52, blue: 0.30))
+            .disabled(!controller.currentFit.isValid)
+        }
+    }
+
+    // MARK: - Fallback Views (Unsupported Hardware / Denied Permission)
+
+    private var unsupportedDeviceView: some View {
+        VStack(spacing: 18) {
+            Image(systemName: "viewfinder.trianglebadge.exclamationmark")
+                .font(.system(size: 54))
+                .foregroundStyle(.secondary)
+            Text("LiDAR saknas på denna enhet")
+                .font(.title3.weight(.bold))
+            Text("LiDAR-mätning kräver en iPhone Pro eller iPad Pro med LiDAR-skanner. Du kan alltid ange stamomkrets manuellt med måttband eller röstguide.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            Button("Tillbaka till manuell inmatning") { onCancel() }
+                .buttonStyle(.borderedProminent)
+        }
+        .padding(28)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(.systemGroupedBackground))
+    }
+
+    private var cameraDeniedView: some View {
+        VStack(spacing: 18) {
+            Image(systemName: "camera.fill")
+                .font(.system(size: 52))
+                .foregroundStyle(.orange)
+            Text("Kameraåtkomst krävs för LiDAR")
+                .font(.title3.weight(.bold))
+            Text("Aktivera kameraåtkomst i iOS-inställningar för att mäta stammen med LiDAR, eller gå tillbaka och fyll i stamomkrets manuellt.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            HStack(spacing: 12) {
+                Button("Tillbaka") { onCancel() }
+                    .buttonStyle(.bordered)
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    Link("Öppna inställningar", destination: url)
+                        .buttonStyle(.borderedProminent)
+                }
+            }
+        }
+        .padding(28)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(.systemGroupedBackground))
+    }
+
+    // MARK: - Helpers
+
+    private func qualityColor(_ q: FitQuality) -> Color {
+        switch q {
+        case .insufficient: return .secondary
+        case .provisional: return .orange
+        case .good: return .green
+        case .high: return .mint
+        }
+    }
+
+    private func qualityIcon(_ q: FitQuality) -> String {
+        switch q {
+        case .insufficient: return "hourglass"
+        case .provisional: return "circle.dotted"
+        case .good: return "checkmark.circle"
+        case .high: return "checkmark.seal.fill"
+        }
+    }
+
+    private func legendDot(color: Color, label: String) -> some View {
+        HStack(spacing: 4) {
+            Circle().fill(color).frame(width: 7, height: 7)
+            Text(label)
+        }
+    }
+
+    private func hudBanner(_ text: String, icon: String, color: Color) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: icon).foregroundStyle(color)
+            Text(text).font(.caption.weight(.medium))
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(.regularMaterial, in: Capsule())
+    }
+}
+
+private struct ARLiDARContainerView: UIViewRepresentable {
+    let controller: LiDARScannerController
+
+    func makeUIView(context: Context) -> ARSCNView {
+        let view = ARSCNView(frame: .zero)
+        view.automaticallyUpdatesLighting = false
+        view.preferredFramesPerSecond = 60
+        controller.attach(arView: view)
+        return view
+    }
+
+    func updateUIView(_ uiView: ARSCNView, context: Context) {}
+}
