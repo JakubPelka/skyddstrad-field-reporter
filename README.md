@@ -1,267 +1,99 @@
-# Fältrapportör för skyddsvärda träd
+# Skyddsvärda Träd (Fältrapportör för skyddsvärda träd)
 
-**Status:** Early proof of concept  
-**Target platform:** Mobile-first web app / PWA  
-**Map engine:** MapLibre GL JS  
-**Primary use case:** Field recording of potential *särskilt skyddsvärda träd* and export of draft observations for later review/import into Artportalen.
+**Field tool for mapping and documenting veteran and ancient trees (*särskilt skyddsvärda träd*) — available as a native iOS app (`Skyddsvärda Träd`, `v0.1.0 build 5`) and a mobile-first web app (PWA), prepared for manual import into SLU Artportalen (`Projekt: Skyddsvärda träd`).**
 
-## Web app
+**Web app (PWA):** `https://jakubpelka.github.io/skyddstrad-field-reporter/`  
+**Native iOS app:** `ios/` (`Skyddsvärda Träd`, iOS 18+, SwiftUI + MapKit + Siri + hands-free voice dialogue).  
+**Distribution / pricing model:** Not yet decided (private field testing and product evaluation phase).  
+**Affiliation disclaimer:** Created by **Perun Utveckling & Handel AB** (`perun.se`). This is **not** an official SLU, Artdatabanken, Artportalen, or Länsstyrelsen application and does not publish directly to Artportalen.
 
-Use the current proof-of-concept web app here:
+---
 
-```text
-https://jakubpelka.github.io/skyddstrad-field-reporter/
-```
+## Why Document Veteran Trees? — Conservation Impact & Field Scenarios
 
-## Purpose
+Ancient, giant, and hollow trees are biodiversity hotspots. A single veteran oak, ash, or lime can host hundreds of species — providing nesting and roosting cavities for **birds** and **bats**, wood-mould (*mulm*) microhabitats for red-listed **beetles and insects**, and bark substrates for rare **lichens, mosses, and fungi**.
 
-This project is an experimental mobile field helper for recording potential **särskilt skyddsvärda träd**.
+Yet many valuable trees across landscapes, pastures, parks, and forests remain unmapped or lack updated vitality/management records. Making regional tree inventory fast and effortless directly helps conservationists, arborists, landowners, and citizen scientists keep records current so valuable trees are recognized and protected in forestry and land-use planning.
 
-It is intended to help with:
+### Real-World Field Scenarios
+- **Tape measure in both hands (`Röstguide` hands-free voice dialogue):** Wrap a tape measure around a 4-meter oak trunk and talk through only the mandatory fields — no tapping required. Say **`"Hej Siri, rapportera skyddsvärda träd"`**, answer each prompt, say **`"Hoppa över"`** to skip a field, **`"Nästa träd"`** to save and immediately lock GPS for the next tree, or add a note at **`"Vill du lägga till kommentar?"`**.
+- **Cold weather, gloves, rain, or brushy terrain:** Dictate species, circumference, status, vitality, cavity size, and management need via iPhone or Bluetooth headset/AirPods without removing gloves.
+- **Checking existing trees before measuring:** Load both public SLU tree layers (**Artportalen** and **f.d. Trädportalen**) directly on the map, inspect previous circumference/status/date records, micro-snap within 5 meters to an existing tree point, and receive automatic duplicate alerts within 20 meters.
+- **Marking a tree remotely on the map:** Tap any point on the map — even kilometers from your current GPS location — and the app automatically calculates distances and selects the nearest `Lokalnamn` relative to that tapped tree point.
 
-- GPS-based field positioning,
-- showing existing tree records from public tree layers,
-- recording tree observations in a Swedish UI,
-- suggesting existing `Lokalnamn` candidates,
-- using municipality name as a fallback locality candidate,
-- saving local drafts in the browser,
-- exporting drafts as XLSX and GeoJSON.
+---
 
-The project is not a replacement for Artportalen and does not publish observations directly.
+## Features & Functions
 
-## Important disclaimer
+### Native iOS App (`ios/`, `v0.1.0 build 5`)
+- **Interactive Apple Maps (`MapKit`) + Public SLU Tree Layers:**
+  - Standard & hybrid satellite map view.
+  - Queries SLU's public ArcGIS FeatureServer (`itemId: 3e9aa2c4fe1243d0afb181b8db1de1a4`) for both **Layer 0 (`Artportalen`)** and **Layer 1 (`f.d. Trädportalen`)**, with offline fallback to sample data.
+  - Separates continuous user GPS tracking (`GPS på` / `Stoppa GPS`) from the **locked tree point** (`Lås GPS som träd` or map tap).
+  - Tap any existing tree pin to inspect recorded species, date, project, locality, circumference, status, hollow stage, management need, and ID — or reuse its exact point and `Lokalnamn`.
+  - Configurable **micro-snapping (≤ 5 m)** to existing trees and **duplicate warning (≤ 20 m)** against both SLU records and local drafts.
+- **Hands-Free Voice Dialogue (`Röstguide`) & Siri:**
+  - Native Swedish Siri shortcut: **`"Hej Siri, rapportera skyddsvärda träd"`** (opens directly into `Röstguide`).
+  - Guided voice interview covering mandatory fields only (`Artnamn`, `Stamomkrets`, `Trädstatus`, `Vitalitet` for living trees only, `Hålstadium`, `Åtgärdsbehov`) + optional **`"Vill du lägga till kommentar?"`**.
+  - Global voice commands at every step: **`"Hoppa över"`**, **`"Nästa träd"`**, **`"Upprepa"`**, **`"Avsluta"`** — plus one-shot **Snabbdiktat** in Swedish or Polish.
+- **3-Tier Artportalen `Lokalnamn` Resolution (Never Moves Tree Coordinates):**
+  1. Nearby `lokalnamn` from loaded SLU tree records,
+  2. Public read-only **SLU Artdatabanken SOS WFS** (`dataProviderId = 1`, 1,000 m radius around the selected tree point) with automatic stripping of trailing province suffixes (e.g. `, Hl`, `, Sk`) + offline cache,
+  3. **SCB Municipality boundary fallback** (`data/municipalities.scb.geojson`, point-in-polygon).
+  - Automatically picks the nearest locality for every newly locked GPS or tapped map point, with 1-tap candidate chips for quick overrides.
+- **Complete Artportalen Tree Form & Live SST Validation:**
+  - Shared local taxon list (`data/TaxonList.csv`, 77 Swedish tree taxa with scientific names and red-list badges `EN`/`CR`).
+  - **Grunduppgifter** (core required fields) + collapsible **Ytterligare attribut** (all `data/form-values.json` project parameters: hole specification, mulm volume, characteristics 1–3, pollard branch diameter, 8× woody vegetation coverage, surroundings 1–3, land use, comments, co-observer).
+  - Live **SST validation**: checks field-verifiable criteria for *särskilt skyddsvärda träd* — **Jätteträd** (circumference > 314 cm / diameter > 100 cm) and **Grovt hålträd** (circumference > 126 cm / diameter > 40 cm + visible cavity). Age (> 200 years) is intentionally not auto-checked.
+- **Verified Artportalen Export (`Projekt: Skyddsvärda träd` v1.2, 50 columns):**
+  - **1-tap Copy & Paste (TSV)** (`Kopiera & öppna Artportalen` → `https://www.artportalen.se/ImportSighting`) with **`WGS84`** default (Swedish decimal comma `,`), plus **`SWEREF 99 TM`** and **`RT90`**, pure numeric `Noggrannhet`, clean `Lokalnamn`, and built-in troubleshooting guide (`i`).
+  - **`.xlsx` Workbook Export & Share** (`Observationer` + `Parametrar` sheets matching `docs/ap2_template_treeproject.xlsx`).
+  - **GeoJSON** export and local JSON backup.
 
-This is **not an official SLU, ArtDatabanken, Artportalen or Länsstyrelsen application**.
+### Web App / PWA (`index.html`, `src/`, `styles/`)
+- Cross-platform mobile-first web app powered by MapLibre GL JS + OpenStreetMap tiles, SLU ArcGIS layers, SCB municipality boundaries, `localStorage` drafts, SheetJS XLSX export, and GeoJSON export.
+- Shares the exact same `data/TaxonList.csv`, `data/form-values.json`, `data/municipalities.scb.geojson`, and `data/existing-trees.sample.geojson` source files with the native iOS app.
 
-Code and issue tracking are available on GitHub:
+---
 
-- Repository: https://github.com/JakubPelka/skyddstrad-field-reporter
-- Issues: https://github.com/JakubPelka/skyddstrad-field-reporter/issues
+## Documentation
 
-Issues are welcome. I will try to look at them without unnecessary delay.
+- **User Manual (iOS + Web):** [docs/MANUAL.md](docs/MANUAL.md)
+- **Known Issues & Limitations:** [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md)
+- **Troubleshooting Guide:** [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)
+- **Template & Mapping Analysis:** [docs/template-analysis.md](docs/template-analysis.md), [docs/artportalen-import.md](docs/artportalen-import.md), [docs/sst-validation.md](docs/sst-validation.md)
 
-All exported data must be reviewed before import into Artportalen.
+---
 
-## Current implementation
+## Product Copy Block (for `perun.se`)
 
-The app currently uses:
+### Svenska (SV)
+- **Namn:** Skyddsvärda Träd
+- **Underrubrik:** Fältverktyg med röstguide och karta för inventering av särskilt skyddsvärda träd.
+- **Beskrivning:** Gamla jätteträd och grova hålträd är livsviktiga miljöer för fåglar, fladdermöss, insekter, lavar och svampar. Med Skyddsvärda Träd ser du redan inrapporterade träd från SLU (Artportalen och f.d. Trädportalen) direkt på kartan, mäter stamomkrets med händerna fria via röstguiden (*"Hej Siri, rapportera skyddsvärda träd"*), får automatisk SST-kontroll och lokalförslag, och exporterar färdiga rader (kopiera/klistra in eller XLSX) för granskning och import i Artportalens projekt *Skyddsvärda träd*.
 
-- MapLibre GL JS for the map,
-- OpenStreetMap raster tiles for the background map,
-- public ArcGIS tree layers from SLU as context data,
-- local SCB municipality boundaries as fallback for locality names,
-- localStorage for drafts,
-- SheetJS/xlsx for XLSX export,
-- `data/TaxonList.csv` as the local taxon/autocomplete source.
+### English (EN)
+- **Name:** Skyddsvärda Träd
+- **Tagline:** Field app with hands-free voice guidance and map layers for surveying veteran trees.
+- **Description:** Ancient and hollow trees are vital biodiversity sanctuaries for birds, bats, saproxylic insects, lichens, and fungi. Skyddsvärda Träd shows existing SLU tree records on the map, guides you hands-free through mandatory measurements while you hold a tape measure, checks veteran-tree criteria live, suggests nearby Artportalen localities automatically, and exports clean 50-column drafts (copy-paste TSV, XLSX, or GeoJSON) ready for review in Artportalen's *Projekt: Skyddsvärda träd*.
 
-## Field workflow
+### Polski (PL)
+- **Nazwa:** Skyddsvärda Träd
+- **Podtytuł:** Aplikacja terenowa z asystentem głosowym i mapą do inwentaryzacji cennych drzew pomnikowych i dziuplastych.
+- **Opis:** Sędziwe, grube i dziuplaste drzewa to kluczowe ostoje bioróżnorodności dla ptaków, nietoperzy, chrząszczy, porostów i grzybów. Skyddsvärda Träd pokazuje na mapie istniejące wpisy z warstw SLU (Artportalen i dawny Trädportalen), prowadzi głosowo przez obowiązkowe pomiary, gdy trzymasz taśmę mierniczą w obu rękach, automatycznie podpowiada najbliższy lokal, weryfikuje kryteria SST i przygotowuje gotowy eksport (TSV / XLSX / GeoJSON) do projektu *Skyddsvärda träd* w SLU Artportalen.
 
-The form is intentionally split into two parts:
+---
 
-1. **Grunduppgifter** – the most important fields shown immediately.
-2. **Ytterligare attribut** – optional project parameters in a collapsible section.
-
-This keeps the mobile UI usable in the field while still supporting Artportalen project parameters when needed.
-
-## Art and scientific name
-
-The app uses:
-
-```text
-data/TaxonList.csv
-```
-
-as the local source for the `Artnamn` and `Vetenskapligt namn` autocomplete fields.
-
-Current UI behavior:
-
-- typing `Skogsek` fills `Quercus robur`,
-- typing `Quercus robur` fills `Skogsek`,
-- if the value is not found in the local taxon list, the app warns the user to check before import.
-
-The user is still responsible for identifying the species. The app should not infer species from nearby tree records.
-
-The parser supports both the current legacy CSV format without header and a future header-based format.
-
-Recommended future header:
-
-```text
-artnamn;scientificName;author;redlistCategory;observationCount25y
-```
-
-## Artportalen template mapping
-
-Reference template:
-
-```text
-docs/ap2_template_treeproject.xlsx
-```
-
-The current XLSX export creates:
-
-- `Observationer`
-- `Parametrar`
-
-The export uses the same main column structure as the Artportalen tree-project template, but must still be tested with the real Artportalen import workflow.
-
-Known uncertainties:
-
-- `Ost` and `Nord` currently receive WGS84 decimal longitude/latitude.
-- `Lokalnamn` must refer to an existing Artportalen locality/fyndplats.
-- observer/med-observer handling is not finalized.
-- Excel validation rules from the original template are not fully reproduced.
-- `Vetenskapligt namn` is kept in the form/local draft only and is **not exported** to the Artportalen XLSX template.
-
-## Real tree data
-
-The public ArcGIS item contains two point layers and both are queried:
-
-- layer `0`: `SLU Skyddsvärda träd - Artportalen`
-- layer `1`: `SLU Skyddsvärda träd - f.d. Trädportalen`
-
-The app loads/refreshes tree records manually with the button:
-
-```text
-Ladda/uppdatera trädposter
-```
-
-It does not automatically reload after every map movement, to avoid repeated network requests on mobile devices.
-
-## Lokalnamn
-
-`Lokalnamn` should not be invented by the app.
-
-Current candidate logic:
-
-1. nearby `lokalnamn` from loaded tree records,
-2. municipality name from local boundary intersect as the last fallback candidate.
-
-The municipality fallback is not a preferred locality. It should only be used when no better nearby `Lokalnamn` is available.
-
-## SCB municipality boundaries
-
-Municipality fallback is configured to load:
-
-```text
-data/municipalities.scb.geojson
-```
-
-If that file is missing, the app falls back to:
-
-```text
-data/municipalities.sample.geojson
-```
-
-The SCB boundary file was prepared manually from SCB Digitala gränser, converted from Shapefile to GeoJSON, transformed to EPSG:4326 and simplified before being added to the app.
-
-SCB boundaries are simplified and suitable here only as a fallback for municipality name, not for precise geospatial analysis.
-
-## Running locally
-
-Use a local web server:
+## Local Development
 
 ```bash
-python -m http.server 8000
+# Run Web PWA locally
+python3 -m http.server 8000
+
+# Regenerate native iOS Xcode project (requires xcodegen)
+cd ios && xcodegen generate
 ```
-
-Then open:
-
-```text
-http://localhost:8000
-```
-
-For GPS testing on iPad/iPhone, GitHub Pages over HTTPS is usually easier.
 
 ## License
 
 MIT.
-
-
-## Required core fields
-
-The app does not save a draft until all core fields in `Grunduppgifter` are filled in.
-
-If a required field is missing, the field is highlighted in red and the browser focuses the first missing value.
-
-Required core fields currently include:
-
-- Artnamn
-- Observationsdatum
-- Lokalnamn i Artportalen
-- Norr / latitud
-- Öst / longitud
-- Noggrannhet
-- Stamomkrets
-- Trädstatus
-- Hålstadium
-- Åtgärdsbehov
-- Vitalitet levande träd (%)
-
-Existing tree popups also show date information when a recognizable date field is present in the loaded source attributes.
-
-
-## XLSX sharing
-
-The app has two XLSX actions:
-
-- `Exportera XLSX` downloads the file.
-- `Dela XLSX` tries to share the generated XLSX through the device share sheet.
-
-If file sharing is not supported by the browser, the app downloads the file and asks the user to attach it manually.
-
-## GPS tracking
-
-`Använd GPS` reads the current location once.
-
-`GPS på` starts continuous GPS tracking and updates the selected observation point as the user moves. Use `Stoppa GPS` to stop tracking.
-
-## SST validation
-
-Before saving a draft, the app checks field-verifiable criteria for särskilt skyddsvärda träd.
-
-The app currently accepts:
-
-- `Jätteträd`: stem circumference above about 314 cm, corresponding to diameter above 100 cm.
-- `Grovt hålträd`: stem circumference above about 126 cm, corresponding to diameter above 40 cm, and a visible/developed cavity.
-
-The age criterion is intentionally not checked in the app.
-
-
-## GPS tracking and locked tree point
-
-The app separates two positions:
-
-- the user's current GPS position,
-- the reported tree point.
-
-`GPS på` / `Stoppa GPS` can continue updating the user's current position.
-
-When the user clicks the map, drags the tree marker, or uses `Använd GPS som trädpunkt`, the reported tree point is locked. After that, continued GPS updates do not overwrite `Norr`, `Öst` or `Noggrannhet` in the form.
-
-After `Spara utkast`, the tree point is unlocked for the next record.
-
-
-## Position section buttons
-
-The Position section uses three main actions:
-
-1. `GPS på` / `Stoppa GPS` – start or stop continuous GPS tracking.
-2. `Använd GPS som trädpunkt` – use the current GPS position as the locked tree point.
-3. `Ladda/uppdatera trädposter` – load existing tree records for the current map view.
-
-This keeps GPS tracking, tree-point locking and context-data loading separate.
-
-
-## Micro-snapping to existing tree records
-
-When existing tree records are loaded, the app can micro-snap a newly selected tree point to an already reported tree if the selected point is within 5 metres.
-
-This is only applied when the user explicitly sets or locks a tree point:
-
-- clicking the map,
-- dragging the tree marker,
-- using `Använd GPS som trädpunkt`.
-
-Continuous GPS tracking does not repeatedly snap the tree point while the user is moving.
-
-When `Använd GPS som trädpunkt` is used, the GPS accuracy value is written to `Noggrannhet` in the form.
