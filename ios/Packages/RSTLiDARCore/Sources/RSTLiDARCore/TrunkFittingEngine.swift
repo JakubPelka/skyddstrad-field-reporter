@@ -38,6 +38,7 @@ public enum ScanGuidance: Equatable, Sendable {
     case aimAtTrunkAndGround
     case includeGroundBase
     case noSuitableTrunkCandidate
+    case belowMinimumDiameterFilter(detectedDiameterCm: Int, minDiameterCm: Int)
     case moveCloserOrAimAtTrunk
     case ambiguousTarget
     case keepSweepingForCoverage
@@ -54,6 +55,9 @@ public enum ScanGuidance: Equatable, Sendable {
             return "Fånga marken vid stambasen för att bestämma mäthöjd."
         case .noSuitableTrunkCandidate:
             return "Inga lämpliga stamkandidater hittades – rikta kameran mot en tydlig trädstam."
+        case .belowMinimumDiameterFilter(let detected, let minD):
+            let estCirc = Int((Double(detected) * .pi).rounded())
+            return "Stam hittad (Ø \(detected) cm / ~\(estCirc) cm omkrets), under valt minimifilter (≥ \(minD) cm Ø). Ändra eller stäng av filtret om du vill mäta klenare stammar."
         case .moveCloserOrAimAtTrunk:
             return "Otillräcklig stamgeometri – rikta mot stammen och rör dig långsamt."
         case .ambiguousTarget:
@@ -202,14 +206,36 @@ public struct TrunkFitResult: Equatable, Sendable {
 
 public enum TrunkFittingEngine {
     public struct Config: Sendable {
-        public var minRadiusMeters: Double = 0.08     // ~50 cm circumference
-        public var maxRadiusMeters: Double = 2.20     // ~1380 cm giant veteran oak
+        /// Sweden's thickest tree (Kvilleken / Rumskullaeken, ~14.0 m circumference ≈ 4.46 m diameter).
+        public static let swedenLargestTreeDiameterMeters: Double = 14.0 / .pi
+        /// Upper diameter limit = Sweden's largest tree + 10% (4.90 m diameter → 2.45 m radius, ~1540 cm circumference).
+        public static let defaultMaxDiameterMeters: Double = 4.90
+        /// Naturvårdsverket SST hollow-tree minimum criterion (40 cm Ø / 126 cm circumference).
+        public static let sstMinCriterionDiameterCm: Double = 40.0
+        /// Default user-configurable lower diameter filter: -20% from the 40 cm SST criterion (32 cm Ø / ~101 cm circumference).
+        public static let defaultLowerFilterDiameterCm: Double = 32.0
+        /// Absolute physical lower detection limit when the user disables the minimum filter (10 cm Ø / ~31 cm circumference).
+        public static let unfilteredMinDiameterCm: Double = 10.0
+
+        /// Physical sensor floor radius (5 cm → 10 cm Ø) so smaller stems can still be detected and cleanly explained if filtered out.
+        public var minRadiusMeters: Double = 0.05
+        /// Upper radius limit: Kvilleken (~4.46 m Ø) + 10% = 4.90 m Ø → 2.45 m radius.
+        public var maxRadiusMeters: Double = 2.45
+        /// Optional user-configurable minimum diameter filter in cm (`nil` = disabled / free measurement mode).
+        /// Defaults to 32 cm Ø (-20% below the 40 cm skyddsvärda träd threshold).
+        public var minFilterDiameterCm: Double? = Config.defaultLowerFilterDiameterCm
         public var sliceHalfThicknessMeters: Double = 0.05 // 10 cm slice thickness
-        public var targetCorridorRadiusMeters: Double = 2.2
+        public var targetCorridorRadiusMeters: Double = 2.9
         public var minArcDegreesForProvisional: Double = 55.0
         public var minInliersForFit: Int = 20
 
-        public init() {}
+        public init(
+            minFilterDiameterCm: Double? = Config.defaultLowerFilterDiameterCm,
+            maxRadiusMeters: Double = Config.defaultMaxDiameterMeters / 2.0
+        ) {
+            self.minFilterDiameterCm = minFilterDiameterCm
+            self.maxRadiusMeters = maxRadiusMeters
+        }
     }
 
     /// Fits a ground-referenced, reticle-targeted dominant cylindrical stem and extracts the
@@ -465,6 +491,20 @@ public enum TrunkFittingEngine {
         let circumferenceCm = 2.0 * .pi * slice.radiusMeters * 100.0
         let rmsCm = slice.residualRMSMeters * 100.0
         let observedArcCm = slice.observedArcPerimeterMeters * 100.0
+
+        // Apply optional user-configurable lower diameter filter (default: 32 cm Ø = -20% from 40 cm SST criterion;
+        // nil = disabled so user can freely measure thinner trees/saplings too!)
+        if let minFilterCm = config.minFilterDiameterCm, diameterCm < minFilterCm {
+            let detInt = Int(diameterCm.rounded())
+            let minInt = Int(minFilterCm.rounded())
+            return .empty(
+                guidance: .belowMinimumDiameterFilter(detectedDiameterCm: detInt, minDiameterCm: minInt),
+                heightMode: heightMode,
+                totalPoints: points.count,
+                viewpoints: totalViewpoints,
+                rejectionReason: "Under valt minimifilter (Ø \(detInt) cm < \(minInt) cm)"
+            )
+        }
 
         // Compute honest geometric confidence percentage (0–99%)
         let confidencePercent = computeConfidencePercent(
@@ -825,7 +865,7 @@ public enum TrunkFittingEngine {
             let along = simd_dot(v, axis)
             guard along >= 0.20 && along <= 2.30 else { return false }
             let proj = baseOnGround + axis * along
-            return simd_distance(pt.position, proj) <= min(2.35, maxStemRadius)
+            return simd_distance(pt.position, proj) <= min(2.85, maxStemRadius)
         }
 
         return SelectedStem(baseOnGround: baseOnGround, axis: axis, points: stemPoints)
@@ -1074,8 +1114,14 @@ public enum TrunkFittingEngine {
         }
 
         // Gate D (Sharp Piecewise-Linear 90° Corner Gate — eliminates exterior building corners & square columns!):
-        if angularCoverageDeg < 185.0 && rms > 0.012 {
+        // Check BOTH the fitted inliers AND the raw slice cloud so RANSAC cannot cherry-pick a tiny circle at the corner tip.
+        if angularCoverageDeg < 185.0 && rms > 0.003 {
             if isSharpPiecewiseLinearCorner(finalInliers, lineStats: inlierLineStats, circleRMS: rms) {
+                return .rejectedNonCylindrical("Skarpt hörn / kantig yta (ej rund stam)")
+            }
+        }
+        if Double(finalInliers.count) / Double(max(1, coords.count)) < 0.72 {
+            if isSharpPiecewiseLinearCorner(coords, lineStats: rawLineStats, circleRMS: max(rms, 0.020)) {
                 return .rejectedNonCylindrical("Skarpt hörn / kantig yta (ej rund stam)")
             }
         }

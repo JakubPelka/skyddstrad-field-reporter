@@ -14,6 +14,7 @@
 		3EC5F93DE26BECAE930D3DA2 /* RSTExporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5BA964F88FE4CB772F3D1EF /* RSTExporter.swift */; };
 		49AE3615AC7D4A61FB744CB5 /* GuidedTreeVoiceSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 056D70278858CF535513420F /* GuidedTreeVoiceSession.swift */; };
 		531F83FB80F56B3500C61C93 /* DraftsExportView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D01F5A48BFD0EF081CF35938 /* DraftsExportView.swift */; };
+		5BC90A53D64F9E4FBF0C95C6 /* TreePhotoStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F511CED69DD3C7604304DB55 /* TreePhotoStore.swift */; };
 		653BCE6E91D08B9D80D7AE2D /* AppShortcuts.strings in Resources */ = {isa = PBXBuildFile; fileRef = 25A7CD086A9ADF5A67C898B9 /* AppShortcuts.strings */; };
 		7512FB2D199D7925612C99CE /* PerunFooter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 659677276903C45970F7A7E2 /* PerunFooter.swift */; };
 		76F3530EC6CE9C614160436D /* LiDARScannerViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7EB7A4376B40C85E4C363109 /* LiDARScannerViewModel.swift */; };
@@ -30,6 +31,7 @@
 		D6EA82FC6A1049EBDA675756 /* TaxonList.csv in Resources */ = {isa = PBXBuildFile; fileRef = 7A9ADCEE2C7AD163E488D396 /* TaxonList.csv */; };
 		EB73CD6E07DE717CAD2F6014 /* municipalities.scb.geojson in Resources */ = {isa = PBXBuildFile; fileRef = 706294B34398B66438EFACEA /* municipalities.scb.geojson */; };
 		F5F94A52EBDDA76FEEC5481F /* RSTShortcuts.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8A026B599E32B38B4C2D376 /* RSTShortcuts.swift */; };
+		F8881A8F2638C12E187D50C5 /* TreePhotoComponents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9FE8ABE4375BD9588E85EC65 /* TreePhotoComponents.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -48,6 +50,7 @@
 		7A9ADCEE2C7AD163E488D396 /* TaxonList.csv */ = {isa = PBXFileReference; path = TaxonList.csv; sourceTree = "<group>"; };
 		7EB7A4376B40C85E4C363109 /* LiDARScannerViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiDARScannerViewModel.swift; sourceTree = "<group>"; };
 		8BE94883B04B66DDD53627D8 /* sv */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = sv; path = sv.lproj/AppShortcuts.strings; sourceTree = "<group>"; };
+		9FE8ABE4375BD9588E85EC65 /* TreePhotoComponents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TreePhotoComponents.swift; sourceTree = "<group>"; };
 		A8CE842CCADFB4DC7484ED79 /* existing-trees.sample.geojson */ = {isa = PBXFileReference; path = "existing-trees.sample.geojson"; sourceTree = "<group>"; };
 		B8A026B599E32B38B4C2D376 /* RSTShortcuts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RSTShortcuts.swift; sourceTree = "<group>"; };
 		C771B92DB98CF757484A6AC8 /* RSTApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RSTApp.swift; sourceTree = "<group>"; };
@@ -58,6 +61,7 @@
 		E5525972BDBFA7CD6B27B93C /* FieldCaptureView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FieldCaptureView.swift; sourceTree = "<group>"; };
 		E5BA964F88FE4CB772F3D1EF /* RSTExporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RSTExporter.swift; sourceTree = "<group>"; };
 		EA9D0597935472528E3A4E3A /* DataServices.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DataServices.swift; sourceTree = "<group>"; };
+		F511CED69DD3C7604304DB55 /* TreePhotoStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TreePhotoStore.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -90,6 +94,7 @@
 				056D70278858CF535513420F /* GuidedTreeVoiceSession.swift */,
 				0E53803704023195D3B1BC59 /* LocationAndVoice.swift */,
 				E5BA964F88FE4CB772F3D1EF /* RSTExporter.swift */,
+				F511CED69DD3C7604304DB55 /* TreePhotoStore.swift */,
 			);
 			path = Services;
 			sourceTree = "<group>";
@@ -138,6 +143,7 @@
 				E1A6092305E2E67305CC0278 /* GuidedTreeVoiceSheet.swift */,
 				659677276903C45970F7A7E2 /* PerunFooter.swift */,
 				79A4A51B227A9655E10F0E52 /* RSTSettingsView.swift */,
+				9FE8ABE4375BD9588E85EC65 /* TreePhotoComponents.swift */,
 			);
 			path = Views;
 			sourceTree = "<group>";
@@ -281,6 +287,8 @@
 				10AB843E347658067BD77CCB /* RSTSettingsView.swift in Sources */,
 				F5F94A52EBDDA76FEEC5481F /* RSTShortcuts.swift in Sources */,
 				8914211002A6F512001AAF05 /* TreeModels.swift in Sources */,
+				F8881A8F2638C12E187D50C5 /* TreePhotoComponents.swift in Sources */,
+				5BC90A53D64F9E4FBF0C95C6 /* TreePhotoStore.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -352,7 +360,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 7;
+				CURRENT_PROJECT_VERSION = 8;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				DEVELOPMENT_TEAM = M556G8H97N;
 				ENABLE_DEBUG_DYLIB = NO;
@@ -420,7 +428,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 7;
+				CURRENT_PROJECT_VERSION = 8;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				DEVELOPMENT_TEAM = M556G8H97N;
 				ENABLE_DEBUG_DYLIB = NO;

@@ -45,7 +45,16 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
     @Published private(set) var elapsedSeconds: Double = 0
     @Published private(set) var timeToFirstEstimateSeconds: Double?
     @Published var heightMode: MeasurementHeightMode = .narrowestUpTo130cm {
-        didSet { triggerRefitNow() }
+        didSet {
+            heightModeSnapshot = heightMode
+            triggerRefitNow()
+        }
+    }
+    @Published var minFilterDiameterCm: Double? = TrunkFittingEngine.Config.defaultLowerFilterDiameterCm {
+        didSet {
+            minFilterDiameterCmSnapshot = minFilterDiameterCm
+            triggerRefitNow()
+        }
     }
 
     // SceneKit overlay nodes attached to the live ARSCNView scene
@@ -183,6 +192,7 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
 
     private func triggerRefitNow() {
         let mode = heightMode
+        let minFilter = minFilterDiameterCm
         processingQueue.async { [weak self] in
             guard let self, !self.isFittingInFlight else { return }
             let pts = self.accumulator.allMeasuredPoints()
@@ -196,7 +206,8 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
                 targetRayOrigin: rayO,
                 targetRayDirection: rayD,
                 cameraPositions: camPositions,
-                heightMode: mode
+                heightMode: mode,
+                config: TrunkFittingEngine.Config(minFilterDiameterCm: minFilter)
             )
             self.isFittingInFlight = false
             Task { @MainActor [weak self] in
@@ -277,12 +288,14 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
                 let allPts = self.accumulator.allMeasuredPoints()
                 let camPositions = self.accumulator.allViewpointPositions()
                 let mode = self.heightModeSnapshot
+                let minFilter = self.minFilterDiameterCmSnapshot
                 newFit = TrunkFittingEngine.fit(
                     points: allPts,
                     targetRayOrigin: camPos,
                     targetRayDirection: camForward,
                     cameraPositions: camPositions,
-                    heightMode: mode
+                    heightMode: mode,
+                    config: TrunkFittingEngine.Config(minFilterDiameterCm: minFilter)
                 )
                 self.isFittingInFlight = false
             }
@@ -300,11 +313,13 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
         }
     }
 
-    // Thread-safe shadow of heightMode for background fitting queue
+    // Thread-safe shadows of settings for background fitting queue
     private nonisolated(unsafe) var heightModeSnapshot: MeasurementHeightMode = .narrowestUpTo130cm
+    private nonisolated(unsafe) var minFilterDiameterCmSnapshot: Double? = TrunkFittingEngine.Config.defaultLowerFilterDiameterCm
 
     private func applyFitUpdate(_ fit: TrunkFitResult) {
         heightModeSnapshot = heightMode
+        minFilterDiameterCmSnapshot = minFilterDiameterCm
         currentFit = fit
         if fit.isValid && timeToFirstEstimateSeconds == nil {
             timeToFirstEstimateSeconds = Date().timeIntervalSince(scanStartedAt)

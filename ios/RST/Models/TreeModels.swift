@@ -322,6 +322,8 @@ public struct TreeDraft: Identifiable, Codable, Equatable, Sendable {
     public var coObserver: String
     public var snappedToExistingTreeID: String?
     public var rawVoiceTranscript: String?
+    /// Local JPEG filenames stored in `TreePhotoStore` and linked directly to this tree point.
+    public var photoFilenames: [String]
 
     public init(
         id: UUID = UUID(),
@@ -361,7 +363,8 @@ public struct TreeDraft: Identifiable, Codable, Equatable, Sendable {
         privateComment: String = "",
         coObserver: String = "",
         snappedToExistingTreeID: String? = nil,
-        rawVoiceTranscript: String? = nil
+        rawVoiceTranscript: String? = nil,
+        photoFilenames: [String] = []
     ) {
         self.id = id
         self.createdAt = createdAt
@@ -401,6 +404,51 @@ public struct TreeDraft: Identifiable, Codable, Equatable, Sendable {
         self.coObserver = coObserver
         self.snappedToExistingTreeID = snappedToExistingTreeID
         self.rawVoiceTranscript = rawVoiceTranscript
+        self.photoFilenames = photoFilenames
+    }
+
+    /// Backward-compatible decoder so existing saved drafts without `photoFilenames` load cleanly.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        createdAt = try c.decode(Date.self, forKey: .createdAt)
+        updatedAt = try c.decode(Date.self, forKey: .updatedAt)
+        species = try c.decode(String.self, forKey: .species)
+        scientificName = try c.decode(String.self, forKey: .scientificName)
+        observationDate = try c.decode(String.self, forKey: .observationDate)
+        localName = try c.decode(String.self, forKey: .localName)
+        latitude = try c.decodeIfPresent(Double.self, forKey: .latitude)
+        longitude = try c.decodeIfPresent(Double.self, forKey: .longitude)
+        coordinateAccuracyMeters = try c.decodeIfPresent(Double.self, forKey: .coordinateAccuracyMeters)
+        stemCircumferenceCm = try c.decodeIfPresent(Int.self, forKey: .stemCircumferenceCm)
+        treeStatus = try c.decode(String.self, forKey: .treeStatus)
+        vitalityPercent = try c.decodeIfPresent(Int.self, forKey: .vitalityPercent)
+        hollowStage = try c.decode(String.self, forKey: .hollowStage)
+        managementNeed = try c.decode(String.self, forKey: .managementNeed)
+        holeSpecification = try c.decode(String.self, forKey: .holeSpecification)
+        mulmVolume = try c.decode(String.self, forKey: .mulmVolume)
+        characteristic1 = try c.decode(String.self, forKey: .characteristic1)
+        characteristic2 = try c.decode(String.self, forKey: .characteristic2)
+        characteristic3 = try c.decode(String.self, forKey: .characteristic3)
+        pollardBranchDiameterCm = try c.decodeIfPresent(Int.self, forKey: .pollardBranchDiameterCm)
+        woodyShrubsUnderCrown = try c.decode(String.self, forKey: .woodyShrubsUnderCrown)
+        woodyYoungTreesUnderCrown = try c.decode(String.self, forKey: .woodyYoungTreesUnderCrown)
+        woodyBroadleafPineUnderCrown = try c.decode(String.self, forKey: .woodyBroadleafPineUnderCrown)
+        woodySpruceUnderCrown = try c.decode(String.self, forKey: .woodySpruceUnderCrown)
+        woodyShrubsOutsideCrown = try c.decode(String.self, forKey: .woodyShrubsOutsideCrown)
+        woodyYoungTreesOutsideCrown = try c.decode(String.self, forKey: .woodyYoungTreesOutsideCrown)
+        woodyBroadleafPineOutsideCrown = try c.decode(String.self, forKey: .woodyBroadleafPineOutsideCrown)
+        woodySpruceOutsideCrown = try c.decode(String.self, forKey: .woodySpruceOutsideCrown)
+        surrounding1 = try c.decode(String.self, forKey: .surrounding1)
+        surrounding2 = try c.decode(String.self, forKey: .surrounding2)
+        surrounding3 = try c.decode(String.self, forKey: .surrounding3)
+        landUse = try c.decode(String.self, forKey: .landUse)
+        publicComment = try c.decode(String.self, forKey: .publicComment)
+        privateComment = try c.decode(String.self, forKey: .privateComment)
+        coObserver = try c.decode(String.self, forKey: .coObserver)
+        snappedToExistingTreeID = try c.decodeIfPresent(String.self, forKey: .snappedToExistingTreeID)
+        rawVoiceTranscript = try c.decodeIfPresent(String.self, forKey: .rawVoiceTranscript)
+        photoFilenames = try c.decodeIfPresent([String].self, forKey: .photoFilenames) ?? []
     }
 
     public static func todayDateString() -> String {

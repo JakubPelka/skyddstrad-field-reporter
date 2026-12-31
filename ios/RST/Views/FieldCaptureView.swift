@@ -41,6 +41,7 @@ struct FieldCaptureView: View {
                         banner(text: toast, icon: "checkmark.circle.fill", color: .green)
                     }
                     coreFieldsCard
+                    TreePhotosCard(model: model)
                     sstBannerCard
                     extraAttributesCard
                     saveButtonsRow
@@ -79,6 +80,8 @@ struct FieldCaptureView: View {
             .fullScreenCover(isPresented: $showLiDARScanner) {
                 LiDARScannerView(
                     sessionCache: model.scanSessionCache,
+                    minFilterEnabled: $model.lidarMinFilterEnabled,
+                    minFilterDiameterCm: $model.lidarMinFilterDiameterCm,
                     onCommitCircumference: { scan in
                         model.applyLiDARScan(scan)
                         showLiDARScanner = false
@@ -143,11 +146,20 @@ struct FieldCaptureView: View {
                                 .stroke(Color.red.opacity(0.6), lineWidth: 1.2)
                         }
                         Annotation("Trädpunkt", coordinate: coord) {
-                            VStack(spacing: 0) {
+                            ZStack(alignment: .topTrailing) {
                                 Image(systemName: "tree.circle.fill")
                                     .font(.title2)
                                     .foregroundStyle(.red)
                                     .background(Circle().fill(.white))
+                                if !model.currentDraft.photoFilenames.isEmpty {
+                                    Text("\(model.currentDraft.photoFilenames.count)")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 4)
+                                        .padding(.vertical, 1)
+                                        .background(Color.blue, in: Capsule())
+                                        .offset(x: 6, y: -4)
+                                }
                             }
                         }
                     }

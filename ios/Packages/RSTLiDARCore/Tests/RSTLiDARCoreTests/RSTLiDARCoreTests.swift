@@ -472,6 +472,102 @@ final class RSTLiDARCoreTests: XCTestCase {
         XCTAssertLessThanOrEqual(fullFit.confidencePercent, 99)
     }
 
+    func testKvillekenPlus10PercentUpperLimitAcceptsGiantAndRejectsOversized() throws {
+        // Default upper limit = 4.90 m diameter (Kvilleken ~14 m circ / 4.46 m Ø + 10% -> maxRadius = 2.45 m)
+        XCTAssertEqual(TrunkFittingEngine.Config().maxRadiusMeters, 2.45, accuracy: 0.01)
+
+        // 1. Giant Kvilleken-class oak: Ø 460 cm (R = 2.30 m, ~1445 cm circumference) -> ACCEPTED!
+        let giantBase = SIMD3<Float>(0, 0, -4.4)
+        var giantCloud = makeGroundPoints(centerXZ: SIMD2(0, -2.2), radius: 2.4)
+        giantCloud += makeCylinderPoints(
+            base: giantBase,
+            radiusAtHeight: { _ in 2.30 },
+            angleRangeDeg: -65...65, // 130° front sweep around giant oak
+            angleStepDeg: 2.5,
+            viewpointCount: 4
+        )
+        let giantFit = TrunkFittingEngine.fit(
+            points: giantCloud,
+            targetRayOrigin: SIMD3(0, 1.3, 0),
+            targetRayDirection: SIMD3(0, 0, -1),
+            heightMode: .dbh130cm
+        )
+        XCTAssertTrue(giantFit.isValid, "Kvilleken-sized giant oak (Ø 460 cm) must be accepted within Kvilleken+10% limit")
+        XCTAssertEqual(try XCTUnwrap(giantFit.diameterCm), 460.0, accuracy: 18.0)
+
+        // 2. Oversized cylindrical silo / wall above 4.90 m Ø (R = 2.80 m -> Ø 560 cm) -> REJECTED!
+        let siloBase = SIMD3<Float>(0, 0, -4.8)
+        var siloCloud = makeGroundPoints(centerXZ: SIMD2(0, -2.2), radius: 2.4)
+        siloCloud += makeCylinderPoints(
+            base: siloBase,
+            radiusAtHeight: { _ in 2.80 },
+            angleRangeDeg: -50...50,
+            angleStepDeg: 2.5,
+            viewpointCount: 4
+        )
+        let siloFit = TrunkFittingEngine.fit(
+            points: siloCloud,
+            targetRayOrigin: SIMD3(0, 1.3, 0),
+            targetRayDirection: SIMD3(0, 0, -1),
+            heightMode: .dbh130cm
+        )
+        XCTAssertFalse(siloFit.isValid, "Structure wider than Kvilleken + 10% (Ø 490 cm) must be rejected")
+    }
+
+    func testLowerDiameterFilterRejectsThinTrunkWhenEnabledAndAllowsWhenDisabled() throws {
+        // Default lower filter is 32 cm Ø (-20% from 40 cm SST hollow-tree criterion)
+        XCTAssertEqual(TrunkFittingEngine.Config().minFilterDiameterCm, 32.0)
+
+        // Thin birch trunk: Ø 22 cm (R = 0.11 m, ~69 cm circumference)
+        let base = SIMD3<Float>(0, 0, -1.8)
+        var thinCloud = makeGroundPoints(centerXZ: SIMD2(0, -1.8), radius: 1.8)
+        thinCloud += makeCylinderPoints(
+            base: base,
+            radiusAtHeight: { _ in 0.11 },
+            angleRangeDeg: 0...360,
+            angleStepDeg: 8.0,
+            viewpointCount: 4
+        )
+
+        // 1. Default SST -20% filter (32 cm Ø) -> cleanly reports belowMinimumDiameterFilter!
+        let filteredFit = TrunkFittingEngine.fit(
+            points: thinCloud,
+            targetRayOrigin: SIMD3(0, 1.3, 0),
+            targetRayDirection: SIMD3(0, 0, -1),
+            heightMode: .dbh130cm,
+            config: TrunkFittingEngine.Config()
+        )
+        XCTAssertFalse(filteredFit.isValid)
+        XCTAssertEqual(filteredFit.confidencePercent, 0)
+        if case .belowMinimumDiameterFilter(let detected, let minD) = filteredFit.guidance {
+            XCTAssertEqual(detected, 22, accuracy: 3)
+            XCTAssertEqual(minD, 32)
+        } else {
+            XCTFail("Expected .belowMinimumDiameterFilter, got \(filteredFit.guidance)")
+        }
+
+        // 2. Filter disabled (nil) -> freely measures thin trunk!
+        let freeFit = TrunkFittingEngine.fit(
+            points: thinCloud,
+            targetRayOrigin: SIMD3(0, 1.3, 0),
+            targetRayDirection: SIMD3(0, 0, -1),
+            heightMode: .dbh130cm,
+            config: TrunkFittingEngine.Config(minFilterDiameterCm: nil)
+        )
+        XCTAssertTrue(freeFit.isValid)
+        XCTAssertEqual(try XCTUnwrap(freeFit.diameterCm), 22.0, accuracy: 2.0)
+
+        // 3. Custom lower filter (20 cm Ø) -> accepts Ø 22 cm trunk!
+        let customFit = TrunkFittingEngine.fit(
+            points: thinCloud,
+            targetRayOrigin: SIMD3(0, 1.3, 0),
+            targetRayDirection: SIMD3(0, 0, -1),
+            heightMode: .dbh130cm,
+            config: TrunkFittingEngine.Config(minFilterDiameterCm: 20.0)
+        )
+        XCTAssertTrue(customFit.isValid)
+    }
+
     // MARK: - Stage C: Uncompressed LAS 1.2 Round-Trip & Session Cache Lifecycle
 
     func testLAS12WriterRoundTripPreservesExactCountAndMillimeterCoordinates() throws {

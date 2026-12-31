@@ -6,12 +6,15 @@ import SwiftUI
 struct LiDARScannerView: View {
     @StateObject private var controller = LiDARScannerController()
     let sessionCache: ScanSessionCache
+    @Binding var minFilterEnabled: Bool
+    @Binding var minFilterDiameterCm: Double
     let onCommitCircumference: (CompletedLiDARScan) -> Void
     let onCancel: () -> Void
 
     @State private var reviewScan: CompletedLiDARScan?
     @State private var show2DReview = false
     @State private var show3DReview = false
+    @State private var showFilterSheet = false
 
     var body: some View {
         ZStack {
@@ -41,8 +44,22 @@ struct LiDARScannerView: View {
                 .padding(.bottom, 16)
             }
         }
+        .onAppear {
+            controller.minFilterDiameterCm = minFilterEnabled ? minFilterDiameterCm : nil
+        }
+        .onChange(of: minFilterEnabled) { _, enabled in
+            controller.minFilterDiameterCm = enabled ? minFilterDiameterCm : nil
+        }
+        .onChange(of: minFilterDiameterCm) { _, val in
+            if minFilterEnabled {
+                controller.minFilterDiameterCm = val
+            }
+        }
         .onDisappear {
             controller.stopAndReleaseResources()
+        }
+        .sheet(isPresented: $showFilterSheet) {
+            diameterFilterSheet
         }
         .sheet(isPresented: $show2DReview) {
             if let scan = reviewScan {
@@ -105,6 +122,17 @@ struct LiDARScannerView: View {
             }
             .pickerStyle(.segmented)
             .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 9))
+
+            Button {
+                showFilterSheet = true
+            } label: {
+                Image(systemName: minFilterEnabled ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                    .font(.subheadline.weight(.semibold))
+                    .padding(8)
+                    .background(.ultraThinMaterial, in: Circle())
+            }
+            .foregroundStyle(minFilterEnabled ? .yellow : .white)
+            .accessibilityLabel("Diameterfilter")
 
             Button {
                 controller.resetScan()
@@ -200,6 +228,28 @@ struct LiDARScannerView: View {
                         .font(.caption2)
                         .foregroundStyle(.orange)
                 }
+            } else if case .belowMinimumDiameterFilter(let detected, let minD) = fit.guidance {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "line.3.horizontal.decrease.circle.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.orange)
+                            .padding(.top, 1)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Stam under minimifilter (Ø \(detected) cm < \(minD) cm)")
+                                .font(.subheadline.weight(.semibold))
+                            Text(fit.guidance.swedishMessage)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Button("Ändra eller stäng av diameterfilter") {
+                        showFilterSheet = true
+                    }
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.bordered)
+                }
+                .padding(.vertical, 2)
             } else if fit.guidance == .noSuitableTrunkCandidate {
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "nosign")
@@ -219,17 +269,23 @@ struct LiDARScannerView: View {
                 .padding(.vertical, 2)
             }
 
-            if fit.guidance != .noSuitableTrunkCandidate {
+            if fit.guidance != .noSuitableTrunkCandidate,
+               case .belowMinimumDiameterFilter = fit.guidance {
+                // Already shown above with filter action button
+            } else if fit.guidance != .noSuitableTrunkCandidate {
                 Text(fit.guidance.swedishMessage)
                     .font(.caption)
                     .foregroundStyle(.primary)
             }
 
-            // Coverage legend
-            HStack(spacing: 12) {
+            // Coverage legend & active diameter range
+            HStack(spacing: 10) {
                 legendDot(color: .green, label: "Skannad yta")
-                legendDot(color: .cyan, label: "Virtuell cylinder")
+                legendDot(color: .cyan, label: "Cylinder")
                 legendDot(color: .yellow, label: "Mätring")
+                Spacer()
+                Text(minFilterEnabled ? "Ø \(Int(minFilterDiameterCm))–490 cm" : "Ø 10–490 cm (fritt)")
+                    .monospacedDigit()
             }
             .font(.system(size: 10))
             .foregroundStyle(.secondary)
@@ -333,6 +389,77 @@ struct LiDARScannerView: View {
         .padding(28)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(.systemGroupedBackground))
+    }
+
+    // MARK: - Diameter Filter Sheet (Kvilleken + 10% upper limit, customizable lower filter)
+
+    private var diameterFilterSheet: some View {
+        NavigationStack {
+            Form {
+                Section("Nedre diameterfilter") {
+                    Toggle("Filtrera bort klena stammar", isOn: $minFilterEnabled)
+
+                    if minFilterEnabled {
+                        let circ = Int((minFilterDiameterCm * .pi).rounded())
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("Minsta diameter")
+                                Spacer()
+                                Text("Ø \(Int(minFilterDiameterCm)) cm (~\(circ) cm omkrets)")
+                                    .font(.subheadline.weight(.semibold).monospacedDigit())
+                            }
+                            Slider(value: $minFilterDiameterCm, in: 10...120, step: 2)
+                        }
+
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                presetChip("SST −20% (32 cm)", value: 32)
+                                presetChip("SST Hålträd (40 cm)", value: 40)
+                                presetChip("Jätteträd −20% (80 cm)", value: 80)
+                                presetChip("Skogsbruk (16 cm)", value: 16)
+                            }
+                        }
+                    } else {
+                        Text("Fritt läge: mäter stammar ända ner till Ø 10 cm (~31 cm omkrets) så appen kan användas även för klenare träd.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Section("Övre diametergräns (automatisk)") {
+                    LabeledContent("Max diameter", value: "Ø 490 cm (~1 540 cm omkrets)")
+                        .font(.subheadline.monospacedDigit())
+                    Text("Baserad på Sveriges grövsta träd (Kvilleken / Rumskullaeken, ~14 m omkrets ≈ Ø 446 cm) + 10% marginal.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle("LiDAR Diameterfilter")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Klar") { showFilterSheet = false }
+                }
+            }
+        }
+        .presentationDetents([.medium])
+    }
+
+    private func presetChip(_ title: String, value: Double) -> some View {
+        Button(title) {
+            minFilterEnabled = true
+            minFilterDiameterCm = value
+        }
+        .font(.caption.weight(.semibold))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(
+            abs(minFilterDiameterCm - value) < 0.5 && minFilterEnabled
+                ? Color.accentColor.opacity(0.2)
+                : Color(.tertiarySystemFill),
+            in: Capsule()
+        )
+        .buttonStyle(.plain)
     }
 
     // MARK: - Helpers

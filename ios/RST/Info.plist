@@ -44,11 +44,13 @@
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.utilities</string>
 	<key>NSCameraUsageDescription</key>
-	<string>Skyddsvärda Träd använder kameran och LiDAR-skannern lokalt på enheten för att uppskatta stamomkrets och diameter. Inga skanningar laddas upp.</string>
+	<string>Skyddsvärda Träd använder kameran och LiDAR-skannern lokalt på enheten för att fota träd och uppskatta stamomkrets. Inga skanningar eller bilder laddas upp.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>RST använder GPS för att låsa positionen på skyddsvärda träd och föreslå närliggande Artportalen-lokaler.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>RST använder mikrofonen när du trycker Diktera för att snabbt fylla i trädslag, stamomkrets och hålstadium.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>Skyddsvärda Träd använder bildbiblioteket när du väljer befintliga trädfoton att koppla till en trädpunkt.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>RST omvandlar röstanteckningar om skyddsvärda träd till formulärfält på svenska eller polska.</string>
 	<key>UIApplicationSceneManifest</key>

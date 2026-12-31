@@ -47,6 +47,18 @@ final class RSTViewModel: ObservableObject {
     @Published var enforceSSTValidation: Bool {
         didSet { UserDefaults.standard.set(enforceSSTValidation, forKey: "rst.enforceSST") }
     }
+    @Published var lidarMinFilterEnabled: Bool {
+        didSet { UserDefaults.standard.set(lidarMinFilterEnabled, forKey: "rst.lidarMinFilterEnabled") }
+    }
+    @Published var lidarMinFilterDiameterCm: Double {
+        didSet { UserDefaults.standard.set(lidarMinFilterDiameterCm, forKey: "rst.lidarMinFilterDiameterCm") }
+    }
+
+    var lidarConfig: TrunkFittingEngine.Config {
+        TrunkFittingEngine.Config(
+            minFilterDiameterCm: lidarMinFilterEnabled ? lidarMinFilterDiameterCm : nil
+        )
+    }
 
     let taxa: [TreeTaxon]
     let formValues: TreeFormValues
@@ -68,6 +80,9 @@ final class RSTViewModel: ObservableObject {
         self.autoFetchSOSLocalities = ud.object(forKey: "rst.autoFetchSOS") as? Bool ?? true
         self.enableMicroSnap = ud.object(forKey: "rst.microSnap") as? Bool ?? true
         self.enforceSSTValidation = ud.object(forKey: "rst.enforceSST") as? Bool ?? false
+        self.lidarMinFilterEnabled = ud.object(forKey: "rst.lidarMinFilterEnabled") as? Bool ?? true
+        let savedMinD = ud.object(forKey: "rst.lidarMinFilterDiameterCm") as? Double
+        self.lidarMinFilterDiameterCm = savedMinD ?? TrunkFittingEngine.Config.defaultLowerFilterDiameterCm
     }
 
     func refreshDrafts() async {
@@ -226,6 +241,27 @@ final class RSTViewModel: ObservableObject {
         }
     }
 
+    // MARK: - Tree Photos Linked to Observation Point
+
+    func attachPhoto(_ image: UIImage) throws {
+        let filename = try TreePhotoStore.savePhoto(
+            image,
+            for: currentDraft.id,
+            latitude: currentDraft.latitude,
+            longitude: currentDraft.longitude
+        )
+        currentDraft.photoFilenames.append(filename)
+    }
+
+    func removePhoto(filename: String) {
+        TreePhotoStore.deletePhoto(filename: filename, draftID: currentDraft.id)
+        currentDraft.photoFilenames.removeAll { $0 == filename }
+    }
+
+    func allSavedDraftPhotoURLs() -> [URL] {
+        drafts.flatMap { TreePhotoStore.existingPhotoURLs(for: $0) }
+    }
+
     // MARK: - Voice Quick-Fill
 
     func toggleVoiceFill() {
@@ -268,6 +304,9 @@ final class RSTViewModel: ObservableObject {
     }
 
     func startNewDraft() {
+        if !isEditingExistingDraft && !currentDraft.photoFilenames.isEmpty {
+            TreePhotoStore.deleteAllPhotos(for: currentDraft.id)
+        }
         currentDraft = TreeDraft()
         isEditingExistingDraft = false
         isTreePointLocked = false
@@ -292,11 +331,13 @@ final class RSTViewModel: ObservableObject {
     }
 
     func deleteDraft(id: UUID) async {
+        TreePhotoStore.deleteAllPhotos(for: id)
         try? await TreeStore.shared.delete(id: id)
         await refreshDrafts()
     }
 
     func clearAllDrafts() async {
+        TreePhotoStore.deleteAllStoredPhotos()
         try? await TreeStore.shared.clearAll()
         await refreshDrafts()
     }

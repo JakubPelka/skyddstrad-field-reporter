@@ -37,6 +37,35 @@ struct RSTSettingsView: View {
                     Toggle("Kräv uppfyllt SST-kriterium vid sparning", isOn: $model.enforceSSTValidation)
                 }
 
+                Section("LiDAR-skanner (diametergränser)") {
+                    Toggle("Nedre diameterfilter aktivt", isOn: $model.lidarMinFilterEnabled)
+
+                    if model.lidarMinFilterEnabled {
+                        let circ = Int((model.lidarMinFilterDiameterCm * .pi).rounded())
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("Minsta diameter")
+                                Spacer()
+                                Text("Ø \(Int(model.lidarMinFilterDiameterCm)) cm (~\(circ) cm omkrets)")
+                                    .font(.subheadline.weight(.semibold).monospacedDigit())
+                            }
+                            Slider(value: $model.lidarMinFilterDiameterCm, in: 10...120, step: 2)
+                        }
+
+                        Button("Återställ standard (SST −20%: Ø 32 cm)") {
+                            model.lidarMinFilterDiameterCm = 32.0
+                        }
+                        .font(.caption)
+                    } else {
+                        Text("Filtret är avstängt – LiDAR mäter fritt ned till Ø 10 cm (~31 cm omkrets).")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    LabeledContent("Övre gräns (Kvilleken + 10%)", value: "Ø 490 cm (~1 540 cm)")
+                        .font(.caption.monospacedDigit())
+                }
+
                 Section("Säkerhetskopia & Rensning") {
                     if let backupURL {
                         ShareLink(item: backupURL) {

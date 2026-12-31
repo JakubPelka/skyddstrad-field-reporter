@@ -156,7 +156,9 @@ public enum RSTExporter {
                     "vitalitet_pct": d.vitalityPercent ?? 0,
                     "halstadium": d.hollowStage,
                     "atgardsbehov": d.managementNeed,
-                    "publik_kommentar": d.publicComment
+                    "publik_kommentar": d.publicComment,
+                    "photo_count": d.photoFilenames.count,
+                    "photo_files": d.photoFilenames
                 ]
             ]
         }

@@ -23,40 +23,56 @@ struct DraftsExportView: View {
                             Button {
                                 model.editDraft(draft)
                             } label: {
-                                VStack(alignment: .leading, spacing: 5) {
-                                    HStack {
-                                        Text(draft.species)
-                                            .font(.headline)
-                                        if let circ = draft.stemCircumferenceCm {
-                                            Text("· \(circ) cm")
-                                                .font(.subheadline)
+                                HStack(alignment: .center, spacing: 10) {
+                                    if let firstPhoto = draft.photoFilenames.first,
+                                       let thumb = TreePhotoStore.loadThumbnail(filename: firstPhoto, draftID: draft.id, maxPixelSize: 120) {
+                                        Image(uiImage: thumb)
+                                            .resizable()
+                                            .scaledToFill()
+                                            .frame(width: 52, height: 52)
+                                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    }
+
+                                    VStack(alignment: .leading, spacing: 5) {
+                                        HStack {
+                                            Text(draft.species)
+                                                .font(.headline)
+                                            if let circ = draft.stemCircumferenceCm {
+                                                Text("· \(circ) cm")
+                                                    .font(.subheadline)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            Spacer()
+                                            Text(draft.observationDate)
+                                                .font(.caption2)
                                                 .foregroundStyle(.secondary)
                                         }
-                                        Spacer()
-                                        Text(draft.observationDate)
+
+                                        HStack(spacing: 8) {
+                                            Label(draft.localName, systemImage: "mappin")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                            if !draft.photoFilenames.isEmpty {
+                                                Label("\(draft.photoFilenames.count)", systemImage: "camera.fill")
+                                                    .font(.caption2.weight(.semibold))
+                                                    .foregroundStyle(.blue)
+                                            }
+                                            Spacer()
+                                            let sst = draft.sstEvaluation
+                                            Text(sst.passes ? (sst.criterion ?? "SST OK") : "Ej SST")
+                                                .font(.caption2.weight(.semibold))
+                                                .padding(.horizontal, 7)
+                                                .padding(.vertical, 2)
+                                                .background((sst.passes ? Color.green : Color.orange).opacity(0.16), in: Capsule())
+                                                .foregroundStyle(sst.passes ? .green : .orange)
+                                        }
+
+                                        Text("\(draft.treeStatus) · \(draft.hollowStage) · \(draft.managementNeed)")
                                             .font(.caption2)
                                             .foregroundStyle(.secondary)
-                                    }
-
-                                    HStack(spacing: 8) {
-                                        Label(draft.localName, systemImage: "mappin")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
                                             .lineLimit(1)
-                                        Spacer()
-                                        let sst = draft.sstEvaluation
-                                        Text(sst.passes ? (sst.criterion ?? "SST OK") : "Ej SST")
-                                            .font(.caption2.weight(.semibold))
-                                            .padding(.horizontal, 7)
-                                            .padding(.vertical, 2)
-                                            .background((sst.passes ? Color.green : Color.orange).opacity(0.16), in: Capsule())
-                                            .foregroundStyle(sst.passes ? .green : .orange)
                                     }
-
-                                    Text("\(draft.treeStatus) · \(draft.hollowStage) · \(draft.managementNeed)")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
                                 }
                                 .padding(.vertical, 4)
                             }
@@ -109,6 +125,13 @@ struct DraftsExportView: View {
                             }
                         } label: {
                             Label("Exportera / Dela GeoJSON", systemImage: "map")
+                        }
+
+                        let allPhotoURLs = model.allSavedDraftPhotoURLs()
+                        if !allPhotoURLs.isEmpty {
+                            ShareLink(items: allPhotoURLs) {
+                                Label("Dela alla trädfoton (\(allPhotoURLs.count))", systemImage: "photo.on.rectangle.angled")
+                            }
                         }
                     } label: {
                         Image(systemName: "square.and.arrow.up")
