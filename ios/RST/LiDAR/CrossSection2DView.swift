@@ -246,7 +246,7 @@ struct CrossSection2DView: View {
                 row("Faktiskt skannad båglängd", String(format: "%.0f cm (%.0f° av 360°)", obsArc, slice.angularCoverageDegrees))
             }
             row("Mätmetod & höjd", "\(fit.heightMode.rawValue) → \(String(format: "%.2f m", slice.measurementHeightMeters))")
-            row("Kvalitet & vyer", "\(fit.quality.rawValue) · \(fit.independentViewpoints) oberoende vyer")
+            row("Tillförlitlighet & kvalitet", "\(fit.confidencePercent)% (\(fit.quality.rawValue)) · \(fit.independentViewpoints) vyer")
             if let rms = fit.residualRMSCm {
                 row("Radiell avvikelse (RMS)", String(format: "%.1f cm", rms))
             }

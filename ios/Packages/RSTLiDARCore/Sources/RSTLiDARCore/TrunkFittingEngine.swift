@@ -37,6 +37,7 @@ public enum FitQuality: String, Codable, Sendable, Comparable {
 public enum ScanGuidance: Equatable, Sendable {
     case aimAtTrunkAndGround
     case includeGroundBase
+    case noSuitableTrunkCandidate
     case moveCloserOrAimAtTrunk
     case ambiguousTarget
     case keepSweepingForCoverage
@@ -51,6 +52,8 @@ public enum ScanGuidance: Equatable, Sendable {
             return "Sikta mot stambasen och marken, svep långsamt upp mot 1,3 m."
         case .includeGroundBase:
             return "Fånga marken vid stambasen för att bestämma mäthöjd."
+        case .noSuitableTrunkCandidate:
+            return "Inga lämpliga stamkandidater hittades – rikta kameran mot en tydlig trädstam."
         case .moveCloserOrAimAtTrunk:
             return "Otillräcklig stamgeometri – rikta mot stammen och rör dig långsamt."
         case .ambiguousTarget:
@@ -100,6 +103,7 @@ public struct CrossSectionSlice: Equatable, Sendable {
 
     public let angularCoverageDegrees: Double
     public let residualRMSMeters: Double
+    public let lineFitRMSMeters: Double
     public let observedArcPerimeterMeters: Double
     public let isIrregularCrossSection: Bool
     public let independentViewpointsInSlice: Int
@@ -109,7 +113,11 @@ public struct CrossSectionSlice: Equatable, Sendable {
 /// numeric circumference/diameter, uncertainty, irregularity qualification, and SST threshold caution.
 public struct TrunkFitResult: Equatable, Sendable {
     public let quality: FitQuality
+    /// Transparent 0–100% geometric confidence score (strictly 0% when no valid cylindrical trunk is detected).
+    public let confidencePercent: Int
     public let guidance: ScanGuidance
+    /// Optional concise Swedish reason when a non-trunk surface (flat wall, room corner, meadow) was rejected.
+    public let rejectionReason: String?
     public let heightMode: MeasurementHeightMode
 
     /// Fitted circular-model diameter & circumference in centimetres.
@@ -158,11 +166,14 @@ public struct TrunkFitResult: Equatable, Sendable {
         guidance: ScanGuidance,
         heightMode: MeasurementHeightMode,
         totalPoints: Int,
-        viewpoints: Int
+        viewpoints: Int,
+        rejectionReason: String? = nil
     ) -> TrunkFitResult {
         TrunkFitResult(
             quality: .insufficient,
+            confidencePercent: 0,
             guidance: guidance,
+            rejectionReason: rejectionReason,
             heightMode: heightMode,
             diameterCm: nil,
             circumferenceCm: nil,
@@ -210,6 +221,7 @@ public enum TrunkFittingEngine {
         targetRayOrigin: SIMD3<Float>,
         targetRayDirection: SIMD3<Float>,
         targetFocusPoint: SIMD3<Float>? = nil,
+        cameraPositions: [SIMD3<Float>] = [],
         heightMode: MeasurementHeightMode = .narrowestUpTo130cm,
         config: Config = Config()
     ) -> TrunkFitResult {
@@ -229,11 +241,28 @@ public enum TrunkFittingEngine {
             rayDir: rayDir,
             explicitFocus: targetFocusPoint
         ) else {
-            return .empty(guidance: .moveCloserOrAimAtTrunk, heightMode: heightMode, totalPoints: points.count, viewpoints: totalViewpoints)
+            let noCandidate = points.count >= 180
+            return .empty(
+                guidance: noCandidate ? .noSuitableTrunkCandidate : .moveCloserOrAimAtTrunk,
+                heightMode: heightMode,
+                totalPoints: points.count,
+                viewpoints: totalViewpoints,
+                rejectionReason: noCandidate ? "Ingen tydlig trädstam i siktlinjen" : nil
+            )
         }
 
         // 2. Estimate local ground reference around the aimed trunk base
-        guard let ground = estimateGroundPlane(points: points, around: anchor) else {
+        let groundOutcome = estimateGroundPlane(points: points, around: anchor)
+        guard case .found(let ground) = groundOutcome else {
+            if case .flatGroundOnly = groundOutcome {
+                return .empty(
+                    guidance: .noSuitableTrunkCandidate,
+                    heightMode: heightMode,
+                    totalPoints: points.count,
+                    viewpoints: totalViewpoints,
+                    rejectionReason: "Endast plan mark/äng utan upprätt stam"
+                )
+            }
             return .empty(guidance: .includeGroundBase, heightMode: heightMode, totalPoints: points.count, viewpoints: totalViewpoints)
         }
 
@@ -246,7 +275,13 @@ public enum TrunkFittingEngine {
         }
 
         guard localCandidates.count >= 40 else {
-            return .empty(guidance: .moveCloserOrAimAtTrunk, heightMode: heightMode, totalPoints: points.count, viewpoints: totalViewpoints)
+            return .empty(
+                guidance: points.count >= 150 ? .noSuitableTrunkCandidate : .moveCloserOrAimAtTrunk,
+                heightMode: heightMode,
+                totalPoints: points.count,
+                viewpoints: totalViewpoints,
+                rejectionReason: points.count >= 150 ? "Ingen upprätt stam ovanför marken" : nil
+            )
         }
 
         guard let stemSelection = selectDominantTargetStem(
@@ -257,7 +292,13 @@ public enum TrunkFittingEngine {
             rayDir: rayDir,
             anchor: anchor
         ) else {
-            return .empty(guidance: .ambiguousTarget, heightMode: heightMode, totalPoints: points.count, viewpoints: totalViewpoints)
+            return .empty(
+                guidance: points.count >= 150 ? .noSuitableTrunkCandidate : .ambiguousTarget,
+                heightMode: heightMode,
+                totalPoints: points.count,
+                viewpoints: totalViewpoints,
+                rejectionReason: points.count >= 150 ? "Ingen sammanhängande upprätt stam" : nil
+            )
         }
 
         let stemAxis = stemSelection.axis
@@ -287,32 +328,102 @@ public enum TrunkFittingEngine {
 
         var validFits: [HeightFit] = []
         var bestInsufficientSlice: CrossSectionSlice?
+        var rejectionReasons: [String] = []
 
         for h in candidateHeights {
             let sliceCenterWorld = stemBase + stemAxis * Float(h)
-            if let slice = fitCrossSectionAt(
+            switch fitCrossSectionAt(
                 height: h,
                 sliceOriginWorld: sliceCenterWorld,
                 uAxis: uAxis,
                 vAxis: vAxis,
                 stemAxis: stemAxis,
                 points: stemPoints,
+                targetRayOrigin: targetRayOrigin,
+                cameraPositions: cameraPositions,
                 config: config
             ) {
+            case .fitted(let slice):
                 let q = classifyQuality(slice: slice, config: config)
                 if q.isCommittable {
                     validFits.append(HeightFit(height: h, slice: slice, quality: q))
                 } else if bestInsufficientSlice == nil || slice.angularCoverageDegrees > (bestInsufficientSlice?.angularCoverageDegrees ?? 0) {
                     bestInsufficientSlice = slice
                 }
+            case .rejectedNonCylindrical(let reason):
+                rejectionReasons.append(reason)
+            case .insufficientPoints:
+                break
             }
         }
 
-        guard !validFits.isEmpty else {
+        // 5. Enforce multi-height vertical cylindrical coherence so isolated curved furniture/wall edges cannot fake a trunk!
+        var coherentFits: [HeightFit] = []
+        var multiHeightAgreementScore: Double = 0.0
+
+        if heightMode == .narrowestUpTo130cm {
+            for fitCandidate in validFits {
+                let peers = validFits.filter { other in
+                    abs(other.height - fitCandidate.height) >= 0.28 &&
+                    areSlicesCoherent(fitCandidate.slice, other.slice)
+                }
+                if !peers.isEmpty {
+                    coherentFits.append(fitCandidate)
+                }
+            }
+            if !coherentFits.isEmpty {
+                multiHeightAgreementScore = min(1.0, Double(coherentFits.count) / 4.0)
+            } else if !validFits.isEmpty {
+                rejectionReasons.append("Saknar cylindrisk kontinuitet längs stammen")
+            }
+        } else if let dbhFit = validFits.first {
+            // In DBH 1.3 m mode, cross-check at least one supporting height (>= 0.30 m away) along the same stem
+            let supportHeights = [0.95, 1.65, 0.75]
+            var coherentSupports = 0
+            for sh in supportHeights {
+                let supportOrigin = stemBase + stemAxis * Float(sh)
+                if case .fitted(let supportSlice) = fitCrossSectionAt(
+                    height: sh,
+                    sliceOriginWorld: supportOrigin,
+                    uAxis: uAxis,
+                    vAxis: vAxis,
+                    stemAxis: stemAxis,
+                    points: stemPoints,
+                    targetRayOrigin: targetRayOrigin,
+                    cameraPositions: cameraPositions,
+                    config: config
+                ), areSlicesCoherent(dbhFit.slice, supportSlice) {
+                    coherentSupports += 1
+                }
+            }
+            if coherentSupports >= 1 {
+                coherentFits.append(dbhFit)
+                multiHeightAgreementScore = min(1.0, Double(coherentSupports) / 2.0)
+            } else {
+                rejectionReasons.append("Saknar cylindrisk kontinuitet längs stammen")
+            }
+        }
+
+        guard !coherentFits.isEmpty else {
+            // If geometric filters actively rejected non-cylindrical shapes (flat walls, room corners, sharp corners),
+            // NEVER leak a phantom slice and explicitly inform the user that no suitable trunk candidate was found!
+            if !rejectionReasons.isEmpty && bestInsufficientSlice == nil {
+                let dominantReason = mostFrequentReason(rejectionReasons)
+                return .empty(
+                    guidance: .noSuitableTrunkCandidate,
+                    heightMode: heightMode,
+                    totalPoints: points.count,
+                    viewpoints: totalViewpoints,
+                    rejectionReason: dominantReason
+                )
+            }
+
             let cov = bestInsufficientSlice?.angularCoverageDegrees ?? 0
             return TrunkFitResult(
                 quality: .insufficient,
-                guidance: cov > 15 ? .keepSweepingForCoverage : .moveCloserOrAimAtTrunk,
+                confidencePercent: 0,
+                guidance: cov > 15 ? .keepSweepingForCoverage : (points.count >= 180 ? .noSuitableTrunkCandidate : .moveCloserOrAimAtTrunk),
+                rejectionReason: cov <= 15 && points.count >= 180 ? "Ingen tydlig rund stamform hittades" : nil,
                 heightMode: heightMode,
                 diameterCm: nil,
                 circumferenceCm: nil,
@@ -341,11 +452,11 @@ public enum TrunkFittingEngine {
         // - For narrowest <= 1.3 m: pick the narrowest valid single-stem section (preferring non-irregular fits when available).
         let chosen: HeightFit
         if heightMode == .narrowestUpTo130cm {
-            let regularFits = validFits.filter { !$0.slice.isIrregularCrossSection }
-            let pool = regularFits.isEmpty ? validFits : regularFits
+            let regularFits = coherentFits.filter { !$0.slice.isIrregularCrossSection }
+            let pool = regularFits.isEmpty ? coherentFits : regularFits
             chosen = pool.min { $0.slice.radiusMeters < $1.slice.radiusMeters }!
         } else {
-            chosen = validFits[0]
+            chosen = coherentFits[0]
         }
 
         let slice = chosen.slice
@@ -354,6 +465,13 @@ public enum TrunkFittingEngine {
         let circumferenceCm = 2.0 * .pi * slice.radiusMeters * 100.0
         let rmsCm = slice.residualRMSMeters * 100.0
         let observedArcCm = slice.observedArcPerimeterMeters * 100.0
+
+        // Compute honest geometric confidence percentage (0–99%)
+        let confidencePercent = computeConfidencePercent(
+            slice: slice,
+            quality: quality,
+            multiHeightScore: multiHeightAgreementScore
+        )
 
         // Conservative uncertainty model: scales with radial RMS residual and inversely with angular coverage
         let coverageFactor = max(1.0, 180.0 / max(55.0, slice.angularCoverageDegrees))
@@ -390,7 +508,9 @@ public enum TrunkFittingEngine {
 
         return TrunkFitResult(
             quality: quality,
+            confidencePercent: confidencePercent,
             guidance: guidance,
+            rejectionReason: nil,
             heightMode: heightMode,
             diameterCm: diameterCm,
             circumferenceCm: circumferenceCm,
@@ -453,22 +573,40 @@ public enum TrunkFittingEngine {
         let normal: SIMD3<Float>
     }
 
-    private static func estimateGroundPlane(points: [MeasuredPoint], around anchor: SIMD3<Float>) -> GroundPlane? {
+    private enum GroundPlaneOutcome {
+        case found(GroundPlane)
+        case flatGroundOnly
+        case missingGround
+    }
+
+    private static func estimateGroundPlane(points: [MeasuredPoint], around anchor: SIMD3<Float>) -> GroundPlaneOutcome {
         // Points within 2.5 m horizontal radius of the aimed trunk
         let nearby = points.filter {
             hypot(Double($0.position.x - anchor.x), Double($0.position.z - anchor.z)) <= 2.5
         }
-        guard nearby.count >= 30 else { return nil }
+        guard nearby.count >= 30 else { return .missingGround }
 
         let ys = nearby.map { $0.position.y }.sorted()
         let p5 = ys[Int(Double(ys.count) * 0.05)]
         let p95 = ys[Int(Double(ys.count) * 0.95)]
-        // Must span at least 0.75 m vertically so we don't mistake a flat wall or bare trunk without ground
-        guard (p95 - p5) >= 0.75 else { return nil }
+        let verticalSpan = p95 - p5
+        // Must span at least 0.75 m vertically so we don't mistake a flat meadow/floor or bare trunk without ground
+        if verticalSpan < 0.75 {
+            let minX = nearby.map(\.position.x).min() ?? 0
+            let maxX = nearby.map(\.position.x).max() ?? 0
+            let minZ = nearby.map(\.position.z).min() ?? 0
+            let maxZ = nearby.map(\.position.z).max() ?? 0
+            let horizontalSpread = hypot(Double(maxX - minX), Double(maxZ - minZ))
+            // Pure flat ground / meadow / floor: wide horizontal plane with virtually no vertical structure!
+            if verticalSpan < 0.40 && horizontalSpread >= 1.0 {
+                return .flatGroundOnly
+            }
+            return .missingGround
+        }
 
         // Select bottom band near p5 (within +0.30 m of lowest 5th percentile)
         let groundCandidates = nearby.filter { $0.position.y <= p5 + 0.30 }
-        guard groundCandidates.count >= 18 else { return nil }
+        guard groundCandidates.count >= 18 else { return .missingGround }
 
         // Deterministic RANSAC plane fit requiring near-vertical normal (slope <= 35°)
         var rng = SplitMix64(seed: 0x525354_47524E44)
@@ -505,20 +643,20 @@ public enum TrunkFittingEngine {
             }
         }
 
-        guard bestInliers >= 12 else { return nil }
-        // Verify ground extends horizontally at least 0.45 m (not just a single trunk foot point)
+        guard bestInliers >= 12 else { return .missingGround }
+        // Verify ground extends horizontally at least 0.40 m (not just a single trunk foot point)
         let inliers = groundCandidates.filter { abs(simd_dot($0.position - bestPoint, bestNormal)) <= 0.06 }
         let minX = inliers.map(\.position.x).min() ?? 0
         let maxX = inliers.map(\.position.x).max() ?? 0
         let minZ = inliers.map(\.position.z).min() ?? 0
         let maxZ = inliers.map(\.position.z).max() ?? 0
         let spread = hypot(Double(maxX - minX), Double(maxZ - minZ))
-        guard spread >= 0.40 else { return nil }
+        guard spread >= 0.40 else { return .missingGround }
 
         // Project anchor vertically onto ground plane
         let t = simd_dot(bestPoint - anchor, bestNormal) / max(0.2, bestNormal.y)
         let groundUnderAnchor = SIMD3<Float>(anchor.x, anchor.y + t, anchor.z)
-        return GroundPlane(point: groundUnderAnchor, normal: bestNormal)
+        return .found(GroundPlane(point: groundUnderAnchor, normal: bestNormal))
     }
 
     private static func heightAbovePlane(_ p: SIMD3<Float>, planePoint: SIMD3<Float>, planeNormal: SIMD3<Float>) -> Double {
@@ -723,7 +861,13 @@ public enum TrunkFittingEngine {
         return (u, v)
     }
 
-    // MARK: - 2D Transverse Cross-Section Circle Fitting (RANSAC + Gauss-Newton Refinement)
+    // MARK: - 2D Transverse Cross-Section Circle Fitting (RANSAC + Gauss-Newton + Anti-False-Positive Gates)
+
+    private enum SliceFitOutcome {
+        case fitted(CrossSectionSlice)
+        case rejectedNonCylindrical(String)
+        case insufficientPoints
+    }
 
     private static func fitCrossSectionAt(
         height: Double,
@@ -732,8 +876,10 @@ public enum TrunkFittingEngine {
         vAxis: SIMD3<Float>,
         stemAxis: SIMD3<Float>,
         points: [MeasuredPoint],
+        targetRayOrigin: SIMD3<Float>,
+        cameraPositions: [SIMD3<Float>],
         config: Config
-    ) -> CrossSectionSlice? {
+    ) -> SliceFitOutcome {
         var slicePts: [(uv: SIMD2<Double>, vp: UInt16)] = []
         let halfThick = Float(config.sliceHalfThicknessMeters)
         for p in points {
@@ -744,10 +890,17 @@ public enum TrunkFittingEngine {
             let v = Double(simd_dot(rel, vAxis))
             slicePts.append((SIMD2<Double>(u, v), p.viewpointIndex))
         }
-        guard slicePts.count >= config.minInliersForFit else { return nil }
+        guard slicePts.count >= config.minInliersForFit else { return .insufficientPoints }
 
         let coords = slicePts.map(\.uv)
         let n = coords.count
+
+        // Gate A (Pre-RANSAC Flat-Wall Gate): if the slice points themselves are strongly planar/linear,
+        // do NOT even attempt to force a huge circle through a flat wall!
+        let rawLineStats = fit2DLinePCA(coords)
+        if rawLineStats.perpDepth90 < max(0.018, 0.065 * rawLineStats.chordSpan) && rawLineStats.rms < 0.030 {
+            return .rejectedNonCylindrical("Plan yta / vägg (ej rund stam)")
+        }
 
         // Deterministic RANSAC 2D circle fitting
         var rng = SplitMix64(seed: 0x43495243 ^ UInt64((height * 1000).rounded()))
@@ -785,12 +938,12 @@ public enum TrunkFittingEngine {
             }
         }
 
-        guard bestRadius > 0 else { return nil }
+        guard bestRadius > 0 else { return .rejectedNonCylindrical("Ingen cirkulär stamform") }
 
         // Collect inliers & refine via geometric Gauss-Newton least-squares!
         let initialTol = max(0.035, min(0.10, bestRadius * 0.12))
         let inliers = coords.filter { abs(hypot($0.x - bestCenter.x, $0.y - bestCenter.y) - bestRadius) <= initialTol }
-        guard inliers.count >= config.minInliersForFit else { return nil }
+        guard inliers.count >= config.minInliersForFit else { return .rejectedNonCylindrical("För få inliers för stam") }
 
         let (refinedCenter, refinedRadius) = refineCircleGaussNewton(
             points: inliers,
@@ -803,6 +956,7 @@ public enum TrunkFittingEngine {
         // Final inlier/outlier partition
         let finalTol = max(0.04, min(0.11, refinedRadius * 0.13))
         var finalInliers: [SIMD2<Double>] = []
+        var finalInlierItems: [(uv: SIMD2<Double>, vp: UInt16)] = []
         var finalOutliers: [SIMD2<Double>] = []
         var sliceViewpoints = Set<UInt16>()
         var sqErrSum = 0.0
@@ -811,15 +965,24 @@ public enum TrunkFittingEngine {
             let err = abs(hypot(item.uv.x - refinedCenter.x, item.uv.y - refinedCenter.y) - refinedRadius)
             if err <= finalTol {
                 finalInliers.append(item.uv)
+                finalInlierItems.append(item)
                 sliceViewpoints.insert(item.vp)
                 sqErrSum += err * err
             } else {
                 finalOutliers.append(item.uv)
             }
         }
-        guard finalInliers.count >= config.minInliersForFit else { return nil }
+        guard finalInliers.count >= config.minInliersForFit else { return .rejectedNonCylindrical("För få inliers för stam") }
 
         let rms = sqrt(sqErrSum / Double(finalInliers.count))
+
+        // Gate B (Post-Refinement Planarity / Flat-Wall Gate):
+        // A genuine curved trunk MUST beat a straight line by a clear margin AND exhibit genuine curvature sagitta!
+        let inlierLineStats = fit2DLinePCA(finalInliers)
+        if inlierLineStats.perpDepth90 < max(0.018, 0.070 * inlierLineStats.chordSpan)
+            || inlierLineStats.rms <= max(0.014, rms * 1.40) {
+            return .rejectedNonCylindrical("Plan yta / vägg (rak profil)")
+        }
 
         // Compute angular bin occupancy (72 bins × 5° = 360°) to separate measured vs inferred arcs!
         let binCount = 72
@@ -848,6 +1011,75 @@ public enum TrunkFittingEngine {
         let occupiedBins = smoothed.filter { $0 }.count
         let angularCoverageDeg = Double(occupiedBins) * 5.0
 
+        // Gate C (Convexity-Toward-Camera Gate — eliminates indoor 4-wall rooms & concave 90° room corners!):
+        // Project camera viewpoint(s) into the slice (u, v) plane.
+        func projectToSlice(_ worldPt: SIMD3<Float>) -> SIMD2<Double> {
+            let rel = worldPt - sliceOriginWorld
+            return SIMD2<Double>(Double(simd_dot(rel, uAxis)), Double(simd_dot(rel, vAxis)))
+        }
+        let targetCam2D = projectToSlice(targetRayOrigin)
+        let allCams2D: [SIMD2<Double>] = cameraPositions.isEmpty
+            ? [targetCam2D]
+            : cameraPositions.map(projectToSlice)
+
+        // 1. Camera MUST be outside the fitted tree cylinder (never standing inside a room fitted as a giant circle!).
+        let anyCameraInsideCircle = allCams2D.contains { cam in
+            hypot(cam.x - refinedCenter.x, cam.y - refinedCenter.y) < refinedRadius * 0.85
+        }
+        if anyCameraInsideCircle {
+            return .rejectedNonCylindrical("Konkav omgivning / rum (kameran inuti cirkeln)")
+        }
+
+        // 2. Surface convexity check: on a real tree trunk, the outward radial vector (pt - center) points TOWARD
+        //    the camera that measured it; inside a concave room corner it points AWAY (dot strongly negative!).
+        if !cameraPositions.isEmpty {
+            var dotSum = 0.0
+            var dotCount = 0
+            for item in finalInlierItems {
+                let idx = Int(item.vp)
+                let cam2D = idx < allCams2D.count ? allCams2D[idx] : targetCam2D
+                let radial = item.uv - refinedCenter
+                let toCam = cam2D - item.uv
+                let rLen = hypot(radial.x, radial.y)
+                let cLen = hypot(toCam.x, toCam.y)
+                guard rLen > 1e-5, cLen > 1e-5 else { continue }
+                dotSum += (radial.x * toCam.x + radial.y * toCam.y) / (rLen * cLen)
+                dotCount += 1
+            }
+            if dotCount > 0 && (dotSum / Double(dotCount)) < 0.08 {
+                return .rejectedNonCylindrical("Konkav yta / innerhörn (ej utåtbuktad stam)")
+            }
+        } else if angularCoverageDeg < 220.0 {
+            // Single-viewpoint fallback (e.g. unit tests without per-viewpoint camera array):
+            // Concave room corners have strongly negative radial-to-camera dot product (< -0.25) AND
+            // fitted circle center closer to camera than the measured points themselves!
+            var dotSum = 0.0
+            var meanPtDistToCam = 0.0
+            for p in finalInliers {
+                let radial = p - refinedCenter
+                let toCam = targetCam2D - p
+                let rLen = hypot(radial.x, radial.y)
+                let cLen = hypot(toCam.x, toCam.y)
+                if rLen > 1e-5 && cLen > 1e-5 {
+                    dotSum += (radial.x * toCam.x + radial.y * toCam.y) / (rLen * cLen)
+                }
+                meanPtDistToCam += cLen
+            }
+            let meanDot = dotSum / Double(finalInliers.count)
+            meanPtDistToCam /= Double(finalInliers.count)
+            let centerDistToCam = hypot(targetCam2D.x - refinedCenter.x, targetCam2D.y - refinedCenter.y)
+            if meanDot < -0.25 || (meanDot < -0.10 && centerDistToCam < meanPtDistToCam - refinedRadius * 0.15) {
+                return .rejectedNonCylindrical("Konkav yta / innerhörn (ej utåtbuktad stam)")
+            }
+        }
+
+        // Gate D (Sharp Piecewise-Linear 90° Corner Gate — eliminates exterior building corners & square columns!):
+        if angularCoverageDeg < 185.0 && rms > 0.012 {
+            if isSharpPiecewiseLinearCorner(finalInliers, lineStats: inlierLineStats, circleRMS: rms) {
+                return .rejectedNonCylindrical("Skarpt hörn / kantig yta (ej rund stam)")
+            }
+        }
+
         // Extract contiguous measured and inferred arc intervals in [0, 2π]
         let (measuredArcs, inferredArcs) = extractArcIntervals(occupied: smoothed, binWidth: binWidth)
 
@@ -870,7 +1102,7 @@ public enum TrunkFittingEngine {
         let irregularityRatio = rms / max(0.05, refinedRadius)
         let isIrregular = (rms > 0.022 && irregularityRatio > 0.048) || rms > 0.040
 
-        return CrossSectionSlice(
+        return .fitted(CrossSectionSlice(
             measurementHeightMeters: height,
             sliceThicknessMeters: config.sliceHalfThicknessMeters * 2.0,
             sliceOriginWorld: sliceOriginWorld,
@@ -885,10 +1117,193 @@ public enum TrunkFittingEngine {
             inferredArcs: inferredArcs,
             angularCoverageDegrees: angularCoverageDeg,
             residualRMSMeters: rms,
+            lineFitRMSMeters: inlierLineStats.rms,
             observedArcPerimeterMeters: observedArcPerimeter,
             isIrregularCrossSection: isIrregular,
             independentViewpointsInSlice: sliceViewpoints.count
+        ))
+    }
+
+    // MARK: - Geometric Anti-False-Positive Helpers & Confidence Scoring
+
+    private struct LinePCAStats {
+        let mean: SIMD2<Double>
+        let direction: SIMD2<Double>
+        let normal: SIMD2<Double>
+        let rms: Double
+        let chordSpan: Double
+        let perpDepth90: Double
+    }
+
+    private static func fit2DLinePCA(_ points: [SIMD2<Double>]) -> LinePCAStats {
+        let n = Double(points.count)
+        guard points.count >= 2 else {
+            return LinePCAStats(mean: .zero, direction: SIMD2(1, 0), normal: SIMD2(0, 1), rms: 0, chordSpan: 0, perpDepth90: 0)
+        }
+        var mean = SIMD2<Double>(0, 0)
+        for p in points { mean += p }
+        mean /= n
+
+        var cxx = 0.0, cxy = 0.0, cyy = 0.0
+        for p in points {
+            let dx = p.x - mean.x
+            let dy = p.y - mean.y
+            cxx += dx * dx
+            cxy += dx * dy
+            cyy += dy * dy
+        }
+        cxx /= n; cxy /= n; cyy /= n
+
+        let trace = cxx + cyy
+        let diff = cxx - cyy
+        let disc = sqrt(max(0.0, diff * diff + 4.0 * cxy * cxy))
+        let lambdaMax = 0.5 * (trace + disc)
+        let lambdaMin = max(0.0, 0.5 * (trace - disc))
+
+        let dir: SIMD2<Double>
+        if abs(cxy) > 1e-10 {
+            let v = SIMD2<Double>(lambdaMax - cyy, cxy)
+            let len = hypot(v.x, v.y)
+            dir = len > 1e-10 ? v / len : SIMD2(1, 0)
+        } else {
+            dir = cxx >= cyy ? SIMD2(1, 0) : SIMD2(0, 1)
+        }
+        let normal = SIMD2<Double>(-dir.y, dir.x)
+
+        var alongVals: [Double] = []
+        var perpVals: [Double] = []
+        alongVals.reserveCapacity(points.count)
+        perpVals.reserveCapacity(points.count)
+        for p in points {
+            let rel = p - mean
+            alongVals.append(rel.x * dir.x + rel.y * dir.y)
+            perpVals.append(rel.x * normal.x + rel.y * normal.y)
+        }
+        alongVals.sort()
+        perpVals.sort()
+        let loIdx = Int(Double(points.count - 1) * 0.05)
+        let hiIdx = Int(Double(points.count - 1) * 0.95)
+        let chordSpan = (alongVals.last ?? 0) - (alongVals.first ?? 0)
+        let perpDepth90 = perpVals[hiIdx] - perpVals[loIdx]
+
+        return LinePCAStats(
+            mean: mean,
+            direction: dir,
+            normal: normal,
+            rms: sqrt(lambdaMin),
+            chordSpan: chordSpan,
+            perpDepth90: perpDepth90
         )
+    }
+
+    /// Detects two straight wall faces meeting at a sharp corner (~55°–125°) that a circle fitter
+    /// might otherwise approximate with a noisy partial arc.
+    private static func isSharpPiecewiseLinearCorner(
+        _ points: [SIMD2<Double>],
+        lineStats: LinePCAStats,
+        circleRMS: Double
+    ) -> Bool {
+        guard points.count >= 20 else { return false }
+        // Project onto chord axis and find the apex (extremum perpendicular to chord)
+        var indexed: [(pt: SIMD2<Double>, along: Double, perp: Double)] = points.map { p in
+            let rel = p - lineStats.mean
+            return (p, rel.x * lineStats.direction.x + rel.y * lineStats.direction.y,
+                    rel.x * lineStats.normal.x + rel.y * lineStats.normal.y)
+        }
+        indexed.sort { $0.along < $1.along }
+
+        // Find interior split index with maximum |perp| (within middle 60% of sorted points)
+        let startIdx = max(6, indexed.count / 5)
+        let endIdx = min(indexed.count - 7, (indexed.count * 4) / 5)
+        guard startIdx < endIdx else { return false }
+
+        var apexIdx = startIdx
+        var bestAbsPerp = -1.0
+        for i in startIdx...endIdx {
+            let ap = abs(indexed[i].perp)
+            if ap > bestAbsPerp {
+                bestAbsPerp = ap
+                apexIdx = i
+            }
+        }
+
+        let leftPts = indexed[0..<apexIdx].map(\.pt)
+        let rightPts = indexed[apexIdx..<indexed.count].map(\.pt)
+        guard leftPts.count >= 6, rightPts.count >= 6 else { return false }
+
+        let l1 = fit2DLinePCA(leftPts)
+        let l2 = fit2DLinePCA(rightPts)
+        let combinedTwoLineRMS = sqrt(
+            (Double(leftPts.count) * l1.rms * l1.rms + Double(rightPts.count) * l2.rms * l2.rms) / Double(points.count)
+        )
+        let cosAngle = abs(l1.direction.x * l2.direction.x + l1.direction.y * l2.direction.y)
+        let angleDeg = acos(min(1.0, max(0.0, cosAngle))) * 180.0 / .pi
+
+        // Two flat faces meeting at ~55°–125° that fit MUCH better as two lines than as a circle!
+        return angleDeg >= 45.0 && angleDeg <= 125.0
+            && max(l1.rms, l2.rms) < 0.018
+            && combinedTwoLineRMS < circleRMS * 0.45
+    }
+
+    private static func areSlicesCoherent(_ a: CrossSectionSlice, _ b: CrossSectionSlice) -> Bool {
+        let centerShift = hypot(a.center2D.x - b.center2D.x, a.center2D.y - b.center2D.y)
+        let maxR = max(a.radiusMeters, b.radiusMeters)
+        let minR = min(a.radiusMeters, b.radiusMeters)
+        let radiusRatio = maxR / max(0.05, minR)
+        return centerShift <= max(0.22, 0.48 * maxR) && radiusRatio <= 2.0
+    }
+
+    private static func mostFrequentReason(_ reasons: [String]) -> String {
+        var counts: [String: Int] = [:]
+        for r in reasons { counts[r, default: 0] += 1 }
+        return counts.max(by: { $0.value < $1.value })?.key ?? "Ingen cylindrisk trädstam hittades"
+    }
+
+    private static func computeConfidencePercent(
+        slice: CrossSectionSlice,
+        quality: FitQuality,
+        multiHeightScore: Double
+    ) -> Int {
+        guard quality.isCommittable else { return 0 }
+
+        // 1. Angular coverage score (0..35)
+        let covNorm = min(1.0, max(0.0, (slice.angularCoverageDegrees - 45.0) / 225.0))
+        let covPts = covNorm * 35.0
+
+        // 2. Radial fit precision score (0..25)
+        let relRMS = slice.residualRMSMeters / max(0.08, slice.radiusMeters)
+        let rmsNorm = min(1.0, max(0.0, 1.0 - (relRMS / 0.12)))
+        let rmsPts = rmsNorm * 25.0
+
+        // 3. Cylindrical-vs-planar gain score (0..15)
+        let gainRatio = slice.lineFitRMSMeters / max(0.005, slice.residualRMSMeters)
+        let gainNorm = min(1.0, max(0.0, (gainRatio - 1.3) / 4.5))
+        let gainPts = gainNorm * 15.0
+
+        // 4. Independent viewpoints score (0..15)
+        let vpPts: Double
+        switch slice.independentViewpointsInSlice {
+        case ...0: vpPts = 0
+        case 1: vpPts = 4
+        case 2: vpPts = 9
+        case 3: vpPts = 13
+        default: vpPts = 15
+        }
+
+        // 5. Multi-height vertical coherence score (0..10)
+        let mhPts = min(1.0, max(0.0, multiHeightScore)) * 10.0
+
+        var total = Int((covPts + rmsPts + gainPts + vpPts + mhPts).rounded())
+        if slice.isIrregularCrossSection {
+            total = min(total, 78)
+        }
+        // Keep confidence score aligned with discrete FitQuality tier
+        switch quality {
+        case .insufficient: return 0
+        case .provisional: return min(64, max(30, total))
+        case .good: return min(84, max(62, total))
+        case .high: return min(99, max(82, total))
+        }
     }
 
     private static func classifyQuality(slice: CrossSectionSlice, config: Config) -> FitQuality {

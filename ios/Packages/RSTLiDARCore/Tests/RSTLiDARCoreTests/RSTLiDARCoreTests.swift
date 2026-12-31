@@ -296,6 +296,182 @@ final class RSTLiDARCoreTests: XCTestCase {
         XCTAssertEqual(acc.allMeasuredPoints().first?.confidence, .high)
     }
 
+    // MARK: - Stage A Negative Cases: Meadow, Flat Wall, 4-Wall Room Corner, Exterior Corner & Confidence
+
+    func testFlatMeadowWithNoTreeReportsNoSuitableCandidate() {
+        var cloud: [MeasuredPoint] = []
+        var x: Float = -2.2
+        var idx = 0
+        while x <= 2.2 {
+            var z: Float = -4.2
+            while z <= -0.6 {
+                // Grass/meadow undulation ±4 cm, no vertical trunk
+                let y = Float(sin(Double(x * 2.1 + z * 1.7)) * 0.04)
+                cloud.append(MeasuredPoint(position: SIMD3(x, y, z), confidence: .high, viewpointIndex: UInt16(idx % 3)))
+                idx += 1
+                z += 0.14
+            }
+            x += 0.14
+        }
+
+        let fit = TrunkFittingEngine.fit(
+            points: cloud,
+            targetRayOrigin: SIMD3(0, 1.3, 0),
+            targetRayDirection: simd_normalize(SIMD3(0, -0.5, -1)),
+            cameraPositions: [SIMD3(0, 1.3, 0), SIMD3(0.4, 1.3, -0.2), SIMD3(-0.4, 1.3, -0.2)],
+            heightMode: .narrowestUpTo130cm
+        )
+
+        XCTAssertFalse(fit.isValid)
+        XCTAssertEqual(fit.quality, .insufficient)
+        XCTAssertEqual(fit.confidencePercent, 0)
+        XCTAssertEqual(fit.guidance, .noSuitableTrunkCandidate)
+        XCTAssertNil(fit.slice)
+        XCTAssertNotNil(fit.rejectionReason)
+    }
+
+    func testSingleFlatIndoorWallIsRejectedAsNonCylindrical() {
+        var cloud = makeGroundPoints(centerXZ: SIMD2(0, -1.8), radius: 2.0)
+        // Flat vertical wall at z = -2.0 with realistic ±8 mm LiDAR noise
+        var x: Float = -1.4
+        var idx = 0
+        while x <= 1.4 {
+            var y: Float = 0.05
+            while y <= 2.2 {
+                let noiseZ = Float(sin(Double(x * 13.0 + y * 9.0)) * 0.008)
+                cloud.append(MeasuredPoint(position: SIMD3(x, y, -2.0 + noiseZ), confidence: .high, viewpointIndex: UInt16(idx % 3)))
+                idx += 1
+                y += 0.04
+            }
+            x += 0.06
+        }
+
+        let cams: [SIMD3<Float>] = [SIMD3(0, 1.3, 0), SIMD3(0.5, 1.3, 0.1), SIMD3(-0.5, 1.3, 0.1)]
+        for mode in MeasurementHeightMode.allCases {
+            let fit = TrunkFittingEngine.fit(
+                points: cloud,
+                targetRayOrigin: SIMD3(0, 1.3, 0),
+                targetRayDirection: SIMD3(0, 0, -1),
+                cameraPositions: cams,
+                heightMode: mode
+            )
+            XCTAssertFalse(fit.isValid, "Flat wall must never be accepted in mode \(mode)")
+            XCTAssertEqual(fit.confidencePercent, 0)
+            XCTAssertEqual(fit.guidance, .noSuitableTrunkCandidate)
+            XCTAssertNil(fit.slice)
+        }
+    }
+
+    func testIndoorRoomFourWallsAndConcaveCornerAreRejected() {
+        // User standing inside a 3.6 m × 3.6 m room (4 walls + floor), scanning toward the front-right 90° corner
+        var cloud = makeGroundPoints(centerXZ: SIMD2(0, 0), radius: 2.2, step: 0.16)
+        let wallHalf: Float = 1.8
+        let ySteps = stride(from: Float(0.05), through: Float(2.2), by: 0.045)
+        let posSteps = stride(from: -wallHalf, through: wallHalf, by: 0.08)
+
+        for y in ySteps {
+            for s in posSteps {
+                // 4 surrounding indoor walls
+                cloud.append(MeasuredPoint(position: SIMD3(s, y, -wallHalf), confidence: .high, viewpointIndex: 0))
+                cloud.append(MeasuredPoint(position: SIMD3(wallHalf, y, s), confidence: .high, viewpointIndex: 1))
+                cloud.append(MeasuredPoint(position: SIMD3(s, y, wallHalf), confidence: .high, viewpointIndex: 2))
+                cloud.append(MeasuredPoint(position: SIMD3(-wallHalf, y, s), confidence: .high, viewpointIndex: 3))
+            }
+        }
+
+        let cams: [SIMD3<Float>] = [
+            SIMD3(0.0, 1.3, 0.0),
+            SIMD3(0.4, 1.3, -0.3),
+            SIMD3(-0.3, 1.3, 0.3),
+            SIMD3(-0.4, 1.3, -0.2)
+        ]
+
+        // Aim directly into the 90° room corner (+1.8, 1.2, -1.8)
+        for mode in MeasurementHeightMode.allCases {
+            let fit = TrunkFittingEngine.fit(
+                points: cloud,
+                targetRayOrigin: SIMD3(0, 1.3, 0),
+                targetRayDirection: simd_normalize(SIMD3(1, 0, -1)),
+                cameraPositions: cams,
+                heightMode: mode
+            )
+            XCTAssertFalse(fit.isValid, "Indoor 4-wall room corner must never produce a trunk fit in \(mode)")
+            XCTAssertEqual(fit.confidencePercent, 0)
+            XCTAssertEqual(fit.guidance, .noSuitableTrunkCandidate)
+            XCTAssertNil(fit.slice)
+        }
+    }
+
+    func testExteriorSharp90DegreeWallCornerIsRejected() {
+        // Exterior 90° corner of a concrete building/pillar facing camera at (0, 1.3, 0)
+        // Apex at (0, y, -1.8), two flat 0.8 m faces angled back at ±45° (convex toward camera!)
+        var cloud = makeGroundPoints(centerXZ: SIMD2(0, -2.2), radius: 2.0)
+        let cos45 = Float(cos(Double.pi / 4.0))
+        var y: Float = 0.05
+        while y <= 2.1 {
+            var d: Float = 0.0
+            while d <= 0.85 {
+                // Left face going back-left, right face going back-right
+                let leftPt = SIMD3<Float>(-d * cos45, y, -1.8 - d * cos45)
+                let rightPt = SIMD3<Float>(d * cos45, y, -1.8 - d * cos45)
+                cloud.append(MeasuredPoint(position: leftPt, confidence: .high, viewpointIndex: 0))
+                cloud.append(MeasuredPoint(position: rightPt, confidence: .high, viewpointIndex: 1))
+                d += 0.04
+            }
+            y += 0.04
+        }
+
+        let fit = TrunkFittingEngine.fit(
+            points: cloud,
+            targetRayOrigin: SIMD3(0, 1.3, 0),
+            targetRayDirection: SIMD3(0, 0, -1),
+            cameraPositions: [SIMD3(-0.6, 1.3, -0.2), SIMD3(0.6, 1.3, -0.2)],
+            heightMode: .dbh130cm
+        )
+
+        XCTAssertFalse(fit.isValid, "Sharp exterior 90° pillar/wall corner must not be accepted as a round trunk")
+        XCTAssertEqual(fit.confidencePercent, 0)
+        XCTAssertEqual(fit.guidance, .noSuitableTrunkCandidate)
+    }
+
+    func testConfidenceScoreScalesWithCoverageAndViewpoints() {
+        let base = SIMD3<Float>(0, 0, -2.4)
+        let ground = makeGroundPoints(centerXZ: SIMD2(0, -2.4))
+
+        let partialCloud = ground + makeCylinderPoints(
+            base: base,
+            radiusAtHeight: { _ in 0.45 },
+            angleRangeDeg: 20...120,
+            viewpointCount: 1
+        )
+        let fullCloud = ground + makeCylinderPoints(
+            base: base,
+            radiusAtHeight: { _ in 0.45 },
+            angleRangeDeg: 0...360,
+            viewpointCount: 5
+        )
+
+        let partialFit = TrunkFittingEngine.fit(
+            points: partialCloud,
+            targetRayOrigin: SIMD3(0, 1.3, 0),
+            targetRayDirection: SIMD3(0, 0, -1),
+            heightMode: .dbh130cm
+        )
+        let fullFit = TrunkFittingEngine.fit(
+            points: fullCloud,
+            targetRayOrigin: SIMD3(0, 1.3, 0),
+            targetRayDirection: SIMD3(0, 0, -1),
+            heightMode: .dbh130cm
+        )
+
+        XCTAssertTrue(partialFit.isValid)
+        XCTAssertTrue(fullFit.isValid)
+        XCTAssertGreaterThan(partialFit.confidencePercent, 25)
+        XCTAssertLessThan(partialFit.confidencePercent, fullFit.confidencePercent)
+        XCTAssertGreaterThanOrEqual(fullFit.confidencePercent, 85)
+        XCTAssertLessThanOrEqual(fullFit.confidencePercent, 99)
+    }
+
     // MARK: - Stage C: Uncompressed LAS 1.2 Round-Trip & Session Cache Lifecycle
 
     func testLAS12WriterRoundTripPreservesExactCountAndMillimeterCoordinates() throws {

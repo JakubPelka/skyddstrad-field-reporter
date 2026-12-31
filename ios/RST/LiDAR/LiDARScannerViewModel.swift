@@ -190,10 +190,12 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
             self.isFittingInFlight = true
             let rayO = self.latestRayOrigin
             let rayD = self.latestRayDirection
+            let camPositions = self.accumulator.allViewpointPositions()
             let fit = TrunkFittingEngine.fit(
                 points: pts,
                 targetRayOrigin: rayO,
                 targetRayDirection: rayD,
+                cameraPositions: camPositions,
                 heightMode: mode
             )
             self.isFittingInFlight = false
@@ -273,11 +275,13 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
                 self.isFittingInFlight = true
                 self.lastFitTime = timestamp
                 let allPts = self.accumulator.allMeasuredPoints()
+                let camPositions = self.accumulator.allViewpointPositions()
                 let mode = self.heightModeSnapshot
                 newFit = TrunkFittingEngine.fit(
                     points: allPts,
                     targetRayOrigin: camPos,
                     targetRayDirection: camForward,
+                    cameraPositions: camPositions,
                     heightMode: mode
                 )
                 self.isFittingInFlight = false

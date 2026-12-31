@@ -66,10 +66,19 @@ struct LiDARScannerView: View {
     private var reticleOverlay: some View {
         ZStack {
             Circle()
-                .stroke(Color.white.opacity(0.75), lineWidth: 1.5)
+                .stroke(
+                    controller.currentFit.guidance == .noSuitableTrunkCandidate
+                        ? Color.orange.opacity(0.75)
+                        : Color.white.opacity(0.75),
+                    lineWidth: 1.5
+                )
                 .frame(width: 44, height: 44)
             Circle()
-                .fill(controller.currentFit.isValid ? Color.green : Color.white)
+                .fill(
+                    controller.currentFit.isValid
+                        ? Color.green
+                        : (controller.currentFit.guidance == .noSuitableTrunkCandidate ? Color.orange : Color.white)
+                )
                 .frame(width: 6, height: 6)
         }
         .allowsHitTesting(false)
@@ -113,13 +122,26 @@ struct LiDARScannerView: View {
     private var liveMeasurementCard: some View {
         let fit = controller.currentFit
         return VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Label(fit.quality.rawValue, systemImage: qualityIcon(fit.quality))
-                    .font(.caption.weight(.bold))
-                    .padding(.horizontal, 9)
+            HStack(spacing: 6) {
+                Label(
+                    fit.guidance == .noSuitableTrunkCandidate ? "Ingen stamkandidat" : fit.quality.rawValue,
+                    systemImage: fit.guidance == .noSuitableTrunkCandidate ? "viewfinder.trianglebadge.exclamationmark" : qualityIcon(fit.quality)
+                )
+                .font(.caption.weight(.bold))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 3)
+                .background(
+                    (fit.guidance == .noSuitableTrunkCandidate ? Color.orange : qualityColor(fit.quality)).opacity(0.22),
+                    in: Capsule()
+                )
+                .foregroundStyle(fit.guidance == .noSuitableTrunkCandidate ? .orange : qualityColor(fit.quality))
+
+                Text("Tillförlitlighet \(fit.confidencePercent)%")
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .padding(.horizontal, 7)
                     .padding(.vertical, 3)
-                    .background(qualityColor(fit.quality).opacity(0.22), in: Capsule())
-                    .foregroundStyle(qualityColor(fit.quality))
+                    .background(confidenceColor(fit.confidencePercent).opacity(0.18), in: Capsule())
+                    .foregroundStyle(confidenceColor(fit.confidencePercent))
 
                 Spacer()
 
@@ -127,6 +149,18 @@ struct LiDARScannerView: View {
                     .font(.caption2.monospaced())
                     .foregroundStyle(.secondary)
             }
+
+            // Confidence progress bar (0% when no suitable candidate)
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.secondary.opacity(0.2))
+                    Capsule()
+                        .fill(confidenceColor(fit.confidencePercent))
+                        .frame(width: max(0, geo.size.width * CGFloat(fit.confidencePercent) / 100.0))
+                }
+            }
+            .frame(height: 5)
 
             if fit.isValid, let circ = fit.circumferenceCm, let diam = fit.diameterCm {
                 HStack(alignment: .firstTextBaseline, spacing: 14) {
@@ -166,11 +200,30 @@ struct LiDARScannerView: View {
                         .font(.caption2)
                         .foregroundStyle(.orange)
                 }
+            } else if fit.guidance == .noSuitableTrunkCandidate {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "nosign")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.orange)
+                        .padding(.top, 1)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Inga lämpliga stamkandidater hittades")
+                            .font(.subheadline.weight(.semibold))
+                        if let reason = fit.rejectionReason {
+                            Text("Orsak: \(reason). Rikta kameran mot en tydlig trädstam och markbas.")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .padding(.vertical, 2)
             }
 
-            Text(fit.guidance.swedishMessage)
-                .font(.caption)
-                .foregroundStyle(.primary)
+            if fit.guidance != .noSuitableTrunkCandidate {
+                Text(fit.guidance.swedishMessage)
+                    .font(.caption)
+                    .foregroundStyle(.primary)
+            }
 
             // Coverage legend
             HStack(spacing: 12) {
@@ -290,6 +343,15 @@ struct LiDARScannerView: View {
         case .provisional: return .orange
         case .good: return .green
         case .high: return .mint
+        }
+    }
+
+    private func confidenceColor(_ pct: Int) -> Color {
+        switch pct {
+        case ..<1: return .secondary
+        case ..<65: return .orange
+        case ..<83: return .green
+        default: return .mint
         }
     }
 

@@ -51,6 +51,11 @@ public struct VoxelPointAccumulator: Sendable {
     public var pointCount: Int { voxels.count }
     public var independentViewpointCount: Int { viewpointPositions.count }
 
+    /// Returns recorded independent camera positions indexed by `MeasuredPoint.viewpointIndex`.
+    public func allViewpointPositions() -> [SIMD3<Float>] {
+        viewpointPositions
+    }
+
     /// Registers a camera pose and returns its independent viewpoint bucket index.
     /// Stationary or nearly identical poses map to the same viewpoint index.
     public mutating func registerViewpoint(cameraPosition: SIMD3<Float>) -> UInt16 {

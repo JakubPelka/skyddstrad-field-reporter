@@ -30,6 +30,7 @@ public enum LASWriter {
         public let observedArcLengthCm: Double?
         public let uncertaintyCm: Double?
         public let quality: String
+        public let confidencePercent: Int
         public let angularCoverageDegrees: Double
         public let residualRMSCm: Double?
         public let isIrregularCrossSection: Bool
@@ -48,6 +49,7 @@ public enum LASWriter {
             self.observedArcLengthCm = fit.observedArcLengthCm
             self.uncertaintyCm = fit.uncertaintyCm
             self.quality = fit.quality.rawValue
+            self.confidencePercent = fit.confidencePercent
             self.angularCoverageDegrees = fit.angularCoverageDegrees
             self.residualRMSCm = fit.residualRMSCm
             self.isIrregularCrossSection = fit.isIrregularCrossSection
