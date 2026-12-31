@@ -34,6 +34,8 @@ struct LiDARScannerView: View {
                     topBar
                     if let warning = controller.trackingWarning {
                         hudBanner(warning, icon: "exclamationmark.triangle.fill", color: .orange)
+                    } else if let motion = controller.motionWarning {
+                        hudBanner(motion, icon: "figure.walk.motion", color: .yellow)
                     }
                     Spacer()
                     liveMeasurementCard
@@ -173,7 +175,7 @@ struct LiDARScannerView: View {
 
                 Spacer()
 
-                Text(String(format: "%.1fs · %d pkt · %d vyer", controller.elapsedSeconds, controller.pointCount, controller.viewpointCount))
+                Text(String(format: "%.1fm · %d vyer · %d pkt", controller.walkedDistanceMeters, controller.viewpointCount, controller.pointCount))
                     .font(.caption2.monospaced())
                     .foregroundStyle(.secondary)
             }
@@ -278,13 +280,16 @@ struct LiDARScannerView: View {
                     .foregroundStyle(.primary)
             }
 
-            // Coverage legend & active diameter range
-            HStack(spacing: 10) {
-                legendDot(color: .green, label: "Skannad yta")
+            // Coverage legend, sensor fusion status & active diameter range
+            HStack(spacing: 8) {
+                legendDot(color: .green, label: "Skannat")
                 legendDot(color: .cyan, label: "Cylinder")
-                legendDot(color: .yellow, label: "Mätring")
+                legendDot(color: .yellow, label: "Ring")
                 Spacer()
-                Text(minFilterEnabled ? "Ø \(Int(minFilterDiameterCm))–490 cm" : "Ø 10–490 cm (fritt)")
+                Text(controller.isMeshSLAMActive ? "IMU+SLAM+LiDAR" : "IMU+LiDAR")
+                    .foregroundStyle(.green)
+                Text("·")
+                Text(minFilterEnabled ? "Ø \(Int(minFilterDiameterCm))–490" : "Ø 10–490")
                     .monospacedDigit()
             }
             .font(.system(size: 10))

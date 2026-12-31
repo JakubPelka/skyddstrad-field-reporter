@@ -931,6 +931,8 @@ public enum TrunkFittingEngine {
             slicePts.append((SIMD2<Double>(u, v), p.viewpointIndex))
         }
         guard slicePts.count >= config.minInliersForFit else { return .insufficientPoints }
+        // Deterministic spatial ordering independent of Dictionary/Set hash seeds across runs
+        slicePts.sort { ($0.uv.x, $0.uv.y) < ($1.uv.x, $1.uv.y) }
 
         let coords = slicePts.map(\.uv)
         let n = coords.count
@@ -1114,13 +1116,13 @@ public enum TrunkFittingEngine {
         }
 
         // Gate D (Sharp Piecewise-Linear 90° Corner Gate — eliminates exterior building corners & square columns!):
-        // Check BOTH the fitted inliers AND the raw slice cloud so RANSAC cannot cherry-pick a tiny circle at the corner tip.
-        if angularCoverageDeg < 185.0 && rms > 0.003 {
+        // Check BOTH the fitted inliers AND the raw slice cloud so RANSAC cannot tuck a circle inside a 90° corner.
+        if angularCoverageDeg < 245.0 && rms > 0.003 {
             if isSharpPiecewiseLinearCorner(finalInliers, lineStats: inlierLineStats, circleRMS: rms) {
                 return .rejectedNonCylindrical("Skarpt hörn / kantig yta (ej rund stam)")
             }
         }
-        if Double(finalInliers.count) / Double(max(1, coords.count)) < 0.72 {
+        if Double(finalInliers.count) / Double(max(1, coords.count)) < 0.85 {
             if isSharpPiecewiseLinearCorner(coords, lineStats: rawLineStats, circleRMS: max(rms, 0.020)) {
                 return .rejectedNonCylindrical("Skarpt hörn / kantig yta (ej rund stam)")
             }

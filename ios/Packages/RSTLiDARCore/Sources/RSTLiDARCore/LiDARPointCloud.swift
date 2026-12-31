@@ -41,24 +41,38 @@ public struct VoxelPointAccumulator: Sendable {
 
     private var voxels: [VoxelKey: MeasuredPoint] = [:]
     private var viewpointPositions: [SIMD3<Float>] = []
+    private var lastCameraPosition: SIMD3<Float>?
+    private var cumulativeWalkMeters: Double = 0.0
     private let minViewpointSeparationMeters: Float = 0.25
 
-    public init(voxelSizeMeters: Float = 0.015, maxPoints: Int = 55_000) {
+    public init(voxelSizeMeters: Float = 0.020, maxPoints: Int = 85_000) {
         self.voxelSizeMeters = max(0.005, voxelSizeMeters)
         self.maxPoints = max(1_000, maxPoints)
     }
 
     public var pointCount: Int { voxels.count }
     public var independentViewpointCount: Int { viewpointPositions.count }
+    /// Total horizontal + vertical camera travel path accumulated during the walk-around scan (meters).
+    public var walkedDistanceMeters: Double { cumulativeWalkMeters }
 
     /// Returns recorded independent camera positions indexed by `MeasuredPoint.viewpointIndex`.
     public func allViewpointPositions() -> [SIMD3<Float>] {
         viewpointPositions
     }
 
-    /// Registers a camera pose and returns its independent viewpoint bucket index.
-    /// Stationary or nearly identical poses map to the same viewpoint index.
+    /// Registers a camera pose (from ARKit IMU + visual SLAM) and returns its independent viewpoint bucket index.
+    /// Stationary or nearly identical poses map to the same viewpoint index, while walking around the tree
+    /// accumulates distance and creates new viewpoint buckets.
     public mutating func registerViewpoint(cameraPosition: SIMD3<Float>) -> UInt16 {
+        if let prev = lastCameraPosition {
+            let step = Double(simd_distance(prev, cameraPosition))
+            // Filter micro-jitter (< 2 cm) and tracking teleport jumps (> 2.5 m)
+            if step >= 0.02 && step <= 2.5 {
+                cumulativeWalkMeters += step
+            }
+        }
+        lastCameraPosition = cameraPosition
+
         for (idx, pos) in viewpointPositions.enumerated() {
             if simd_distance(pos, cameraPosition) < minViewpointSeparationMeters {
                 return UInt16(min(idx, Int(UInt16.max)))
@@ -69,8 +83,10 @@ public struct VoxelPointAccumulator: Sendable {
         return UInt16(min(nextIdx, Int(UInt16.max)))
     }
 
-    /// Inserts measured points into the voxel grid, keeping higher-confidence returns
-    /// and respecting the strict memory cap without fabricating any geometry.
+    /// Inserts measured points into the unified world-frame voxel grid, keeping higher-confidence returns
+    /// and respecting the memory cap without fabricating any geometry.
+    /// When the cap is reached during a long 360° walk-around, new viewpoints can still replace older
+    /// medium-confidence voxels so the back side of a tree is never starved.
     public mutating func append(_ batch: [MeasuredPoint]) {
         let inv = 1.0 / voxelSizeMeters
         for pt in batch {
@@ -96,6 +112,8 @@ public struct VoxelPointAccumulator: Sendable {
     public mutating func reset() {
         voxels.removeAll(keepingCapacity: false)
         viewpointPositions.removeAll(keepingCapacity: false)
+        lastCameraPosition = nil
+        cumulativeWalkMeters = 0.0
     }
 
     public func allMeasuredPoints() -> [MeasuredPoint] {

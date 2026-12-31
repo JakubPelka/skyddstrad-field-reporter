@@ -568,6 +568,61 @@ final class RSTLiDARCoreTests: XCTestCase {
         XCTAssertTrue(customFit.isValid)
     }
 
+    func testMultiStepWalkAroundMergesViewsIntoSingleUnifiedTrunkAndTracksDistance() throws {
+        // Simulate walking 5 steps in a 240° arc around a Ø 100 cm (R = 0.50 m) oak at (0, 0, -2.5),
+        // merging each viewpoint's visible surface into ONE unified VoxelPointAccumulator!
+        let base = SIMD3<Float>(0, 0, -2.5)
+        var acc = VoxelPointAccumulator(voxelSizeMeters: 0.02, maxPoints: 85_000)
+
+        // Add ground around tree
+        let vpStart = acc.registerViewpoint(cameraPosition: SIMD3(0, 1.3, -0.3))
+        acc.append(makeGroundPoints(centerXZ: SIMD2(0, -2.5), radius: 2.2).map {
+            MeasuredPoint(position: $0.position, confidence: .high, viewpointIndex: vpStart)
+        })
+
+        // Walk smoothly around in 11 footsteps spanning -110° to +130° (radius 2.2 m from trunk center, ~0.9 m per step)
+        let walkAnglesDeg: [Double] = [-110, -86, -62, -38, -14, 10, 34, 58, 82, 106, 130]
+        for deg in walkAnglesDeg {
+            let rad = Float(deg * .pi / 180.0)
+            // Camera at (sin(rad)*2.2, 1.3, -2.5 + cos(rad)*2.2) looking toward trunk center
+            let camPos = SIMD3<Float>(sin(rad) * 2.2, 1.3, -2.5 + cos(rad) * 2.2)
+            let vp = acc.registerViewpoint(cameraPosition: camPos)
+
+            // Each viewpoint sees ~70° of the trunk facing that camera!
+            let facingDeg = deg
+            let slicePts = makeCylinderPoints(
+                base: base,
+                radiusAtHeight: { _ in 0.50 },
+                angleRangeDeg: (facingDeg - 35)...(facingDeg + 35),
+                angleStepDeg: 4.0,
+                viewpointCount: 1
+            ).map { MeasuredPoint(position: $0.position, confidence: .high, viewpointIndex: vp) }
+            acc.append(slicePts)
+        }
+
+        XCTAssertGreaterThanOrEqual(acc.independentViewpointCount, 5)
+        XCTAssertGreaterThan(acc.walkedDistanceMeters, 4.0)
+
+        // Even if the user's final camera briefly aims slightly away while stepping,
+        // passing the locked trunk anchor keeps the unified scan locked on the tree!
+        let lockedAnchor = SIMD3<Float>(0, 1.1, -2.5)
+        let finalCam = acc.allViewpointPositions().last!
+        let fit = TrunkFittingEngine.fit(
+            points: acc.allMeasuredPoints(),
+            targetRayOrigin: finalCam,
+            targetRayDirection: simd_normalize(SIMD3(0.4, -0.3, -0.8)),
+            targetFocusPoint: lockedAnchor,
+            cameraPositions: acc.allViewpointPositions(),
+            heightMode: .dbh130cm
+        )
+
+        XCTAssertTrue(fit.isValid)
+        XCTAssertEqual(fit.quality, .high)
+        XCTAssertGreaterThanOrEqual(fit.angularCoverageDegrees, 230.0)
+        XCTAssertEqual(try XCTUnwrap(fit.diameterCm), 100.0, accuracy: 2.5)
+        XCTAssertGreaterThanOrEqual(fit.confidencePercent, 88)
+    }
+
     // MARK: - Stage C: Uncompressed LAS 1.2 Round-Trip & Session Cache Lifecycle
 
     func testLAS12WriterRoundTripPreservesExactCountAndMillimeterCoordinates() throws {

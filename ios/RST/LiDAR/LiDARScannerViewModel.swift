@@ -39,9 +39,12 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
     @Published private(set) var isLiDARSupported: Bool = ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth)
     @Published private(set) var cameraPermissionDenied: Bool = false
     @Published private(set) var trackingWarning: String?
+    @Published private(set) var motionWarning: String?
+    @Published private(set) var isMeshSLAMActive: Bool = false
     @Published private(set) var currentFit: TrunkFitResult
     @Published private(set) var pointCount: Int = 0
     @Published private(set) var viewpointCount: Int = 0
+    @Published private(set) var walkedDistanceMeters: Double = 0
     @Published private(set) var elapsedSeconds: Double = 0
     @Published private(set) var timeToFirstEstimateSeconds: Double?
     @Published var heightMode: MeasurementHeightMode = .narrowestUpTo130cm {
@@ -66,9 +69,13 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
 
     // Background processing state (decoupled from 60fps AR render thread!)
     private let processingQueue = DispatchQueue(label: "se.perun.rst.lidar.processing", qos: .userInitiated)
-    private var accumulator = VoxelPointAccumulator(voxelSizeMeters: 0.015, maxPoints: 50_000)
+    private var accumulator = VoxelPointAccumulator(voxelSizeMeters: 0.020, maxPoints: 85_000)
     private var lastSampleTime: TimeInterval = 0
     private var lastFitTime: TimeInterval = 0
+    private var lastPoseTimestamp: TimeInterval = 0
+    private var lastCameraTransform: simd_float4x4?
+    private var trackingNormalSince: TimeInterval?
+    private var lockedTargetAnchor: SIMD3<Float>?
     private var isFittingInFlight = false
     private var scanStartedAt: Date = Date()
     private var latestRayOrigin = SIMD3<Float>(0, 1.3, 0)
@@ -120,10 +127,19 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
         resetAccumulator()
 
         let config = ARWorldTrackingConfiguration()
+        // Fuse IMU/INS gravity alignment + visual photogrammetry SLAM + LiDAR depth/mesh loop closure
+        config.worldAlignment = .gravity
+        config.isAutoFocusEnabled = true
         if ARWorldTrackingConfiguration.supportsFrameSemantics(.smoothedSceneDepth) {
             config.frameSemantics.insert(.smoothedSceneDepth)
         } else if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
             config.frameSemantics.insert(.sceneDepth)
+        }
+        if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
+            config.sceneReconstruction = .mesh
+            isMeshSLAMActive = true
+        } else {
+            isMeshSLAMActive = false
         }
         config.planeDetection = [.horizontal]
         config.environmentTexturing = .none
@@ -149,6 +165,8 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
         currentFit = .empty(guidance: .aimAtTrunkAndGround, heightMode: heightMode, totalPoints: 0, viewpoints: 0)
         pointCount = 0
         viewpointCount = 0
+        walkedDistanceMeters = 0
+        motionWarning = nil
         pointCloudNode.geometry = nil
         cylinderNode.isHidden = true
         ringNode.isHidden = true
@@ -170,6 +188,10 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
             self?.accumulator.reset()
             self?.lastSampleTime = 0
             self?.lastFitTime = 0
+            self?.lastPoseTimestamp = 0
+            self?.lastCameraTransform = nil
+            self?.trackingNormalSince = nil
+            self?.lockedTargetAnchor = nil
             self?.isFittingInFlight = false
         }
     }
@@ -201,10 +223,12 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
             let rayO = self.latestRayOrigin
             let rayD = self.latestRayDirection
             let camPositions = self.accumulator.allViewpointPositions()
+            let lockedAnchor = self.lockedTargetAnchor
             let fit = TrunkFittingEngine.fit(
                 points: pts,
                 targetRayOrigin: rayO,
                 targetRayDirection: rayD,
+                targetFocusPoint: lockedAnchor,
                 cameraPositions: camPositions,
                 heightMode: mode,
                 config: TrunkFittingEngine.Config(minFilterDiameterCm: minFilter)
@@ -217,6 +241,11 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
     }
 
     // MARK: - ARSessionDelegate
+
+    nonisolated func sessionShouldAttemptRelocalization(_ session: ARSession) -> Bool {
+        // Keep unified world coordinate map if user briefly lowers phone or walks around a large tree
+        true
+    }
 
     nonisolated func session(_ session: ARSession, didUpdate frame: ARFrame) {
         let timestamp = frame.timestamp
@@ -233,8 +262,8 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
             switch reason {
             case .excessiveMotion: warning = "Rör dig långsammare – för snabb rörelse."
             case .insufficientFeatures: warning = "Rikta mot stammen och marken (låg struktur)."
-            case .initializing: warning = "Initierar LiDAR-spårning…"
-            case .relocalizing: warning = "Återställer spårning…"
+            case .initializing: warning = "Initierar IMU + LiDAR-spårning…"
+            case .relocalizing: warning = "Återställer kameraposition i skanningen…"
             @unknown default: warning = "Begränsad spårning."
             }
         }
@@ -242,8 +271,13 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
         // Only accumulate points when AR tracking is normal (prevents drift corruption!)
         guard case .normal = trackingState,
               let sceneDepth = frame.smoothedSceneDepth ?? frame.sceneDepth else {
+            processingQueue.async { [weak self] in
+                self?.trackingNormalSince = nil
+                self?.lastCameraTransform = nil
+            }
             Task { @MainActor [weak self] in
                 self?.trackingWarning = warning
+                self?.motionWarning = nil
             }
             return
         }
@@ -256,29 +290,74 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
 
         processingQueue.async { [weak self] in
             guard let self else { return }
+
+            // Post-relocalization settle cooldown (0.35s) so VIO/IMU pose converges before merging points
+            if self.trackingNormalSince == nil {
+                self.trackingNormalSince = timestamp
+            }
+            let settled = (timestamp - (self.trackingNormalSince ?? timestamp)) >= 0.35
+
+            // IMU-fused camera motion gate: measure angular & linear velocity between poses so fast whip-pans
+            // never smear depth frames across the unified 3D point cloud while walking around a tree!
+            var isMovingTooFast = false
+            if let prevTransform = self.lastCameraTransform, self.lastPoseTimestamp > 0 {
+                let dt = timestamp - self.lastPoseTimestamp
+                if dt > 0.005 && dt < 0.5 {
+                    let prevPos = SIMD3<Float>(prevTransform.columns.3.x, prevTransform.columns.3.y, prevTransform.columns.3.z)
+                    let curPos = SIMD3<Float>(worldFromCamera.columns.3.x, worldFromCamera.columns.3.y, worldFromCamera.columns.3.z)
+                    let linearSpeed = Double(simd_distance(prevPos, curPos)) / dt
+
+                    let qPrev = simd_quatf(prevTransform)
+                    let qCur = simd_quatf(worldFromCamera)
+                    let qDelta = simd_mul(qCur, qPrev.inverse)
+                    let dotClamped = min(1.0, max(-1.0, Double(abs(qDelta.real))))
+                    let angleRad = 2.0 * acos(dotClamped)
+                    let angularSpeed = angleRad / dt
+
+                    if angularSpeed > 1.25 || linearSpeed > 1.65 {
+                        isMovingTooFast = true
+                    }
+                }
+            }
+            self.lastCameraTransform = worldFromCamera
+            self.lastPoseTimestamp = timestamp
+
             // Throttle depth unprojection to ~6 Hz to stay cool, smooth, and memory-bounded
             guard timestamp - self.lastSampleTime >= 0.16 else { return }
             self.lastSampleTime = timestamp
+
+            guard settled else {
+                Task { @MainActor [weak self] in
+                    self?.trackingWarning = "Stabiliserar kameraposition…"
+                    self?.motionWarning = nil
+                }
+                return
+            }
 
             let camPos = SIMD3<Float>(worldFromCamera.columns.3.x, worldFromCamera.columns.3.y, worldFromCamera.columns.3.z)
             let camForward = simd_normalize(SIMD3<Float>(-worldFromCamera.columns.2.x, -worldFromCamera.columns.2.y, -worldFromCamera.columns.2.z))
             self.latestRayOrigin = camPos
             self.latestRayDirection = camForward
 
+            // Always register camera travel path in world space so walk-around progress updates smoothly
             let vpIndex = self.accumulator.registerViewpoint(cameraPosition: camPos)
-            let extracted = Self.unprojectDepthFrame(
-                depthMap: depthMap,
-                confidenceMap: confidenceMap,
-                intrinsics: intrinsics,
-                imageResolution: imageRes,
-                worldFromCamera: worldFromCamera,
-                viewpointIndex: vpIndex
-            )
-            self.accumulator.append(extracted)
+
+            if !isMovingTooFast {
+                let extracted = Self.unprojectDepthFrame(
+                    depthMap: depthMap,
+                    confidenceMap: confidenceMap,
+                    intrinsics: intrinsics,
+                    imageResolution: imageRes,
+                    worldFromCamera: worldFromCamera,
+                    viewpointIndex: vpIndex
+                )
+                self.accumulator.append(extracted)
+            }
 
             let displayPts = self.accumulator.displayPoints(maxCount: 7500)
             let totalCount = self.accumulator.pointCount
             let vpCount = self.accumulator.independentViewpointCount
+            let walkedMeters = self.accumulator.walkedDistanceMeters
 
             // Refit asynchronously ~every 0.45s
             var newFit: TrunkFitResult?
@@ -289,22 +368,39 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
                 let camPositions = self.accumulator.allViewpointPositions()
                 let mode = self.heightModeSnapshot
                 let minFilter = self.minFilterDiameterCmSnapshot
-                newFit = TrunkFittingEngine.fit(
+                let lockedAnchor = self.lockedTargetAnchor
+                let candidateFit = TrunkFittingEngine.fit(
                     points: allPts,
                     targetRayOrigin: camPos,
                     targetRayDirection: camForward,
+                    targetFocusPoint: lockedAnchor,
                     cameraPositions: camPositions,
                     heightMode: mode,
                     config: TrunkFittingEngine.Config(minFilterDiameterCm: minFilter)
                 )
+                // Once we have a valid trunk fit, lock/refine the world-space stem anchor so walking
+                // around the tree (even if the camera dips briefly over roots) stays locked on this tree!
+                if candidateFit.isValid, let base = candidateFit.stemBaseWorld, let axis = candidateFit.stemAxisWorld {
+                    let stemMid = base + axis * 1.1
+                    if let prev = self.lockedTargetAnchor {
+                        self.lockedTargetAnchor = simd_mix(prev, stemMid, SIMD3<Float>(repeating: 0.35))
+                    } else {
+                        self.lockedTargetAnchor = stemMid
+                    }
+                }
+                newFit = candidateFit
                 self.isFittingInFlight = false
             }
+
+            let fastHint: String? = isMovingTooFast ? "Rör dig något lugnare för skarp sammanslagning." : nil
 
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.trackingWarning = nil
+                self.motionWarning = fastHint
                 self.pointCount = totalCount
                 self.viewpointCount = vpCount
+                self.walkedDistanceMeters = walkedMeters
                 self.updatePointCloudOverlay(points: displayPts)
                 if let fit = newFit {
                     self.applyFitUpdate(fit)
@@ -376,7 +472,10 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
 
             for x in Swift.stride(from: 0, to: width, by: strideStep) {
                 let d = depthRow[x]
-                guard d.isFinite, d >= 0.35, d <= 4.6 else { continue }
+                // Cap at 4.0 m where iPhone LiDAR depth stays tight for multi-view walk-around fusion
+                guard d.isFinite, d >= 0.35, d <= 4.0 else { continue }
+                // Sub-sample distant background (3.0–4.0 m) so trunk points always keep priority in voxel budget
+                if d > 3.0 && ((x / strideStep) % 2 != 0 || (y / strideStep) % 2 != 0) { continue }
 
                 let confRaw = confRow?[x] ?? 2
                 guard let conf = DepthConfidence(rawValue: confRaw), conf >= .medium else { continue }
