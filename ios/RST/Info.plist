@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>$(DEVELOPMENT_LANGUAGE)</string>
+	<key>CFBundleDisplayName</key>
+	<string>Skyddsvärda Träd</string>
+	<key>CFBundleExecutable</key>
+	<string>$(EXECUTABLE_NAME)</string>
+	<key>CFBundleIdentifier</key>
+	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>$(PRODUCT_NAME)</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>INAlternativeAppNames</key>
+	<array>
+		<dict>
+			<key>INAlternativeAppName</key>
+			<string>Skyddsvärda träd</string>
+			<key>INAlternativeAppNamePronunciationHint</key>
+			<string>skyddsvärda träd</string>
+		</dict>
+		<dict>
+			<key>INAlternativeAppName</key>
+			<string>Skyddsvärda Träd</string>
+			<key>INAlternativeAppNamePronunciationHint</key>
+			<string>skyddsvärda träd</string>
+		</dict>
+		<dict>
+			<key>INAlternativeAppName</key>
+			<string>RST</string>
+			<key>INAlternativeAppNamePronunciationHint</key>
+			<string>R S T</string>
+		</dict>
+	</array>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.utilities</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>RST använder GPS för att låsa positionen på skyddsvärda träd och föreslå närliggande Artportalen-lokaler.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>RST använder mikrofonen när du trycker Diktera för att snabbt fylla i trädslag, stamomkrets och hålstadium.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>RST omvandlar röstanteckningar om skyddsvärda träd till formulärfält på svenska eller polska.</string>
+	<key>UIApplicationSceneManifest</key>
+	<dict>
+		<key>UIApplicationSupportsMultipleScenes</key>
+		<false/>
+	</dict>
+	<key>UILaunchScreen</key>
+	<dict/>
+	<key>UISupportedInterfaceOrientations</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+	</array>
+</dict>
+</plist>

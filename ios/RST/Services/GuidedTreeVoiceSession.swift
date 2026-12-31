@@ -1,0 +1,720 @@
+import AVFoundation
+import Foundation
+import Speech
+
+/// Step-by-step hands-free Swedish/Polish voice interview for recording *skyddsvärda träd*
+/// while holding a tape measure in both hands:
+/// - Walks ONLY through mandatory fields (`Artnamn`, `Stamomkrets`, `Trädstatus`, `Vitalitet` if living,
+///   `Hålstadium`, `Åtgärdsbehov`) + optional final `"Vill du lägga till kommentar?"`.
+/// - Global voice commands at every step:
+///   - `"Hoppa över"` / `"Skippa"` / `"Pomiń"` -> skip current parameter
+///   - `"Nästa träd"` / `"Następne drzewo"` -> save current tree immediately & start GPS + dialog for the next tree
+///   - `"Upprepa"` / `"Powtórz"` -> repeat current prompt
+///   - `"Avsluta"` / `"Stopp"` / `"Koniec"` -> stop session cleanly
+@MainActor
+final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
+    enum Step: Int, CaseIterable, Identifiable {
+        case species
+        case circumference
+        case treeStatus
+        case vitality
+        case hollowStage
+        case managementNeed
+        case comment
+        case readyForNext
+
+        var id: Int { rawValue }
+
+        var title: String {
+            switch self {
+            case .species: return "Trädslag"
+            case .circumference: return "Stamomkrets (cm)"
+            case .treeStatus: return "Trädstatus"
+            case .vitality: return "Vitalitet (%)"
+            case .hollowStage: return "Hålstadium"
+            case .managementNeed: return "Åtgärdsbehov"
+            case .comment: return "Kommentar"
+            case .readyForNext: return "Klart — nästa träd?"
+            }
+        }
+
+        func prompt(isPolish: Bool) -> String {
+            if isPolish {
+                switch self {
+                case .species: return "Jaki gatunek drzewa?"
+                case .circumference: return "Obwód pnia w centymetrach?"
+                case .treeStatus: return "Stan drzewa? Żywe, martwe stojące czy leżące?"
+                case .vitality: return "Witalność w procentach?"
+                case .hollowStage: return "Dziuple? Brak, poniżej 10, 10 do 19, 20 do 29 czy powyżej 30?"
+                case .managementNeed: return "Potrzeba zabiegów? Pilne, wkrótce, przyszłe czy brak?"
+                case .comment: return "Czy chcesz dodać komentarz?"
+                case .readyForNext: return "Powiedz następne drzewo lub zakończ."
+                }
+            }
+            switch self {
+            case .species: return "Vilket trädslag?"
+            case .circumference: return "Stamomkrets i centimeter?"
+            case .treeStatus: return "Trädstatus? Levande, dött stående eller dött liggande?"
+            case .vitality: return "Vitalitet i procent?"
+            case .hollowStage: return "Hålstadium? Inga hål, under 10, 10 till 19, 20 till 29 eller över 30?"
+            case .managementNeed: return "Åtgärdsbehov? Akut, snart, framtida eller inget?"
+            case .comment: return "Vill du lägga till kommentar?"
+            case .readyForNext: return "Säg nästa träd eller avsluta."
+            }
+        }
+    }
+
+    enum Phase: Equatable {
+        case idle
+        case acquiringGPS
+        case speaking(String)
+        case listening
+        case saving
+        case finished
+    }
+
+    @Published private(set) var isActive: Bool = false
+    @Published private(set) var currentStep: Step = .species
+    @Published private(set) var phase: Phase = .idle
+    @Published private(set) var liveTranscript: String = ""
+    @Published private(set) var lastFeedback: String = ""
+    @Published private(set) var savedTreeCount: Int = 0
+    @Published private(set) var draft: TreeDraft = TreeDraft()
+    @Published private(set) var gpsSummary: String = "Hämtar GPS…"
+
+    private weak var model: RSTViewModel?
+    private let synthesizer = AVSpeechSynthesizer()
+    private let audioEngine = AVAudioEngine()
+    private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
+    private var recognitionTask: SFSpeechRecognitionTask?
+    private var speechContinuation: CheckedContinuation<Void, Never>?
+    private var silenceTimer: Task<Void, Never>?
+    private var noSpeechTimer: Task<Void, Never>?
+    private var gpsPrewarmTask: Task<Void, Never>?
+
+    private var isPolish: Bool {
+        model?.isPolish ?? false
+    }
+
+    private var localeIdentifier: String {
+        model?.speechLocaleIdentifier ?? "sv-SE"
+    }
+
+    override init() {
+        super.init()
+        synthesizer.delegate = self
+    }
+
+    // MARK: - Public Controls
+
+    func start(with model: RSTViewModel) {
+        self.model = model
+        self.savedTreeCount = 0
+        self.isActive = true
+        self.lastFeedback = ""
+
+        SFSpeechRecognizer.requestAuthorization { [weak self] status in
+            Task { @MainActor in
+                guard let self else { return }
+                guard status == .authorized else {
+                    self.lastFeedback = "Taligenkänning krävs i iOS-inställningar."
+                    self.stop()
+                    return
+                }
+                await self.beginNextTree(announceIntro: true)
+            }
+        }
+    }
+
+    func stop() {
+        isActive = false
+        stopListeningOnly()
+        gpsPrewarmTask?.cancel()
+        gpsPrewarmTask = nil
+        if synthesizer.isSpeaking {
+            synthesizer.stopSpeaking(at: .immediate)
+        }
+        resumeSpeechWaiter()
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        phase = .finished
+    }
+
+    func manualSkipStep() {
+        stopListeningOnly()
+        if synthesizer.isSpeaking {
+            synthesizer.stopSpeaking(at: .immediate)
+            resumeSpeechWaiter()
+        }
+        Task { await advanceFromCurrentStep(skipped: true) }
+    }
+
+    func manualNextTree() {
+        stopListeningOnly()
+        if synthesizer.isSpeaking {
+            synthesizer.stopSpeaking(at: .immediate)
+            resumeSpeechWaiter()
+        }
+        Task { await finalizeCurrentTreeAndStartNext() }
+    }
+
+    // MARK: - Tree Lifecycle
+
+    private func beginNextTree(announceIntro: Bool) async {
+        guard isActive, let model else { return }
+        draft = TreeDraft(
+            treeStatus: "Levande",
+            hollowStage: "Inga hål synliga",
+            managementNeed: "Inget"
+        )
+        currentStep = .species
+        liveTranscript = ""
+        gpsSummary = "Låser GPS…"
+        phase = .acquiringGPS
+
+        // Start GPS + SLU/SOS locality lookup immediately in background while asking the first question!
+        gpsPrewarmTask?.cancel()
+        gpsPrewarmTask = Task { @MainActor [weak self, weak model] in
+            guard let self, let model else { return }
+            if let fix = await model.locationManager.snapshotFreshFix(timeoutSeconds: 4.5) {
+                let lat = fix.coordinate.latitude
+                let lon = fix.coordinate.longitude
+                let acc = max(1, fix.horizontalAccuracy.rounded())
+                self.draft.latitude = lat
+                self.draft.longitude = lon
+                self.draft.coordinateAccuracyMeters = acc
+                self.gpsSummary = "GPS ±\(Int(acc)) m"
+
+                let cached = await TreeStore.shared.cachedLocalities()
+                let candidates = await RSTLocalityService.shared.suggestLocalities(
+                    latitude: lat,
+                    longitude: lon,
+                    existingTrees: model.existingTrees,
+                    cachedLocalities: cached,
+                    querySOS: model.autoFetchSOSLocalities
+                )
+                if let best = candidates.first, self.draft.localName.isEmpty {
+                    self.draft.localName = best.name
+                    self.gpsSummary = "\(best.name) (±\(Int(acc)) m)"
+                }
+            } else {
+                self.gpsSummary = "GPS saknas"
+            }
+        }
+
+        if announceIntro {
+            let intro = isPolish
+                ? "Tryb głosowy drzew. Mów pomiń, aby przeskoczyć, lub następne drzewo, aby zapisać."
+                : "Röstguide startad. Säg hoppa över eller nästa träd när som helst."
+            await speak(intro)
+        }
+        guard isActive else { return }
+        await askCurrentStep()
+    }
+
+    private func askCurrentStep() async {
+        guard isActive else { return }
+        liveTranscript = ""
+        let question = currentStep.prompt(isPolish: isPolish)
+        await speak(question)
+        guard isActive else { return }
+        startListeningForCurrentStep()
+    }
+
+    private func advanceFromCurrentStep(skipped: Bool) async {
+        guard isActive else { return }
+        if skipped {
+            lastFeedback = isPolish ? "Pominięto: \(currentStep.title)" : "Hoppade över: \(currentStep.title)"
+        }
+
+        switch currentStep {
+        case .species:
+            currentStep = .circumference
+            await askCurrentStep()
+        case .circumference:
+            currentStep = .treeStatus
+            await askCurrentStep()
+        case .treeStatus:
+            // Only ask vitality for living trees!
+            if draft.treeStatus == "Levande" {
+                currentStep = .vitality
+            } else {
+                draft.vitalityPercent = nil
+                currentStep = .hollowStage
+            }
+            await askCurrentStep()
+        case .vitality:
+            currentStep = .hollowStage
+            await askCurrentStep()
+        case .hollowStage:
+            currentStep = .managementNeed
+            await askCurrentStep()
+        case .managementNeed:
+            currentStep = .comment
+            await askCurrentStep()
+        case .comment:
+            await saveCurrentTreeAndPromptNext()
+        case .readyForNext:
+            await beginNextTree(announceIntro: false)
+        }
+    }
+
+    private func finalizeCurrentTreeAndStartNext() async {
+        guard isActive else { return }
+        await saveCurrentDraftIfMeaningful()
+        guard isActive else { return }
+        await beginNextTree(announceIntro: false)
+    }
+
+    private func saveCurrentTreeAndPromptNext() async {
+        guard isActive else { return }
+        let confirmation = await saveCurrentDraftIfMeaningful()
+        guard isActive else { return }
+        currentStep = .readyForNext
+        let prompt = isPolish
+            ? "\(confirmation) Powiedz następne drzewo lub zakończ."
+            : "\(confirmation) Säg nästa träd eller avsluta."
+        await speak(prompt)
+        guard isActive else { return }
+        startListeningForCurrentStep()
+    }
+
+    @discardableResult
+    private func saveCurrentDraftIfMeaningful() async -> String {
+        phase = .saving
+        // Wait briefly for initial GPS + locality lock if still running
+        await gpsPrewarmTask?.value
+
+        guard let model else { return "" }
+        let hasData = !draft.species.isEmpty || draft.stemCircumferenceCm != nil || !draft.publicComment.isEmpty
+        guard hasData else {
+            return isPolish ? "Nic nie zapisano." : "Inget sparat."
+        }
+        if draft.species.isEmpty {
+            draft.species = "Obestämt trädslag"
+        }
+        if draft.coordinateAccuracyMeters == nil && draft.latitude != nil {
+            draft.coordinateAccuracyMeters = 10
+        }
+
+        do {
+            try await TreeStore.shared.upsert(draft)
+            await model.refreshDrafts()
+            savedTreeCount += 1
+
+            let sst = draft.sstEvaluation
+            let circPart = draft.stemCircumferenceCm.map { "\($0) cm" } ?? ""
+            let locPart = draft.localName.isEmpty ? "" : (isPolish ? "w \(draft.localName)" : "nära \(draft.localName)")
+            let sstPart = sst.passes ? (sst.criterion ?? "SST OK") : ""
+            let pieces = [draft.species, circPart, sstPart, locPart].filter { !$0.isEmpty }
+            let summary = (isPolish ? "Zapisano: " : "Sparat: ") + pieces.joined(separator: ", ") + "."
+            lastFeedback = summary
+            return summary
+        } catch {
+            lastFeedback = "Fel vid sparning: \(error.localizedDescription)"
+            return isPolish ? "Błąd zapisu." : "Kunde inte spara."
+        }
+    }
+
+    // MARK: - Handling Spoken Utterances
+
+    private func handleUtterance(_ rawText: String) async {
+        guard isActive else { return }
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            await askCurrentStep()
+            return
+        }
+
+        let lower = trimmed.lowercased()
+
+        // 1. Global voice commands (work at EVERY step!)
+        if matchesAny(lower, ["avsluta", "stoppa guide", "stopp", "sluta", "zakończ", "koniec", "stop"]) {
+            if currentStep != .readyForNext && (!draft.species.isEmpty || draft.stemCircumferenceCm != nil) {
+                let conf = await saveCurrentDraftIfMeaningful()
+                await speak(conf)
+            }
+            stop()
+            return
+        }
+
+        if matchesAny(lower, ["nästa träd", "nasta trad", "nytt träd", "następne drzewo", "kolejne drzewo", "next tree"]) {
+            if currentStep == .readyForNext {
+                await beginNextTree(announceIntro: false)
+            } else {
+                let conf = await saveCurrentDraftIfMeaningful()
+                await speak(conf + (isPolish ? " Kolejne drzewo." : " Nästa träd."))
+                await beginNextTree(announceIntro: false)
+            }
+            return
+        }
+
+        if matchesAny(lower, ["hoppa över", "hoppa over", "skippa", "pomiń", "przeskocz", "skip"]) {
+            await advanceFromCurrentStep(skipped: true)
+            return
+        }
+
+        if matchesAny(lower, ["upprepa", "igen", "vad sa du", "powtórz", "repeat"]) {
+            await askCurrentStep()
+            return
+        }
+
+        // 2. Step-specific parsing
+        switch currentStep {
+        case .species:
+            let taxa = model?.taxa ?? []
+            var temp = draft
+            TreeVoiceHelper.applyVoiceTranscript(trimmed, to: &temp, taxa: taxa)
+            if !temp.species.isEmpty {
+                draft.species = temp.species
+                draft.scientificName = temp.scientificName
+                // Bonus: if user also spoke circumference in the same breath ("Skogsek 350"), capture it too!
+                if let c = temp.stemCircumferenceCm, draft.stemCircumferenceCm == nil {
+                    draft.stemCircumferenceCm = c
+                }
+                lastFeedback = "Art: \(draft.species)"
+                if draft.stemCircumferenceCm != nil {
+                    currentStep = .treeStatus
+                    await askCurrentStep()
+                } else {
+                    await advanceFromCurrentStep(skipped: false)
+                }
+            } else {
+                // Keep spoken name as custom species if clearly not noise, or re-ask once
+                await speak(isPolish ? "Nie rozpoznałem gatunku. Powtórz lub powiedz pomiń." : "Uppfattade inte trädslaget. Säg igen eller hoppa över.")
+                guard isActive else { return }
+                startListeningForCurrentStep()
+            }
+
+        case .circumference:
+            if let cm = Self.parseNumber(from: lower), cm >= 10, cm <= 1500 {
+                draft.stemCircumferenceCm = cm
+                lastFeedback = "Stamomkrets: \(cm) cm"
+                await advanceFromCurrentStep(skipped: false)
+            } else {
+                await speak(isPolish ? "Podaj liczbę w centymetrach lub powiedz pomiń." : "Säg omkrets i centimeter, eller hoppa över.")
+                guard isActive else { return }
+                startListeningForCurrentStep()
+            }
+
+        case .treeStatus:
+            if lower.contains("ligg") || lower.contains("leż") || lower.contains("powalon") {
+                draft.treeStatus = "Dött liggande"
+            } else if lower.contains("stående") || lower.contains("dött") || lower.contains("död") || lower.contains("martw") || lower.contains("such") {
+                draft.treeStatus = "Dött stående"
+            } else if lower.contains("saknas") || lower.contains("brak") {
+                draft.treeStatus = "Träd saknas"
+            } else if lower.contains("levande") || lower.contains("żyw") {
+                draft.treeStatus = "Levande"
+            } else {
+                await speak(isPolish ? "Powiedz żywe, martwe stojące, leżące lub pomiń." : "Säg levande, dött stående, dött liggande eller hoppa över.")
+                guard isActive else { return }
+                startListeningForCurrentStep()
+                return
+            }
+            lastFeedback = "Status: \(draft.treeStatus)"
+            await advanceFromCurrentStep(skipped: false)
+
+        case .vitality:
+            if let pct = Self.parseNumber(from: lower), pct >= 0, pct <= 100 {
+                draft.vitalityPercent = pct
+                lastFeedback = "Vitalitet: \(pct)%"
+                await advanceFromCurrentStep(skipped: false)
+            } else {
+                await speak(isPolish ? "Podaj procent od 0 do 100 lub powiedz pomiń." : "Säg en siffra mellan 0 och 100, eller hoppa över.")
+                guard isActive else { return }
+                startListeningForCurrentStep()
+            }
+
+        case .hollowStage:
+            if let stage = Self.parseHollowStage(from: lower) {
+                draft.hollowStage = stage
+                lastFeedback = "Hålstadium: \(stage)"
+                await advanceFromCurrentStep(skipped: false)
+            } else {
+                await speak(isPolish ? "Powiedz brak dziupli, poniżej 10, 10 do 19, 20 do 29 lub powyżej 30." : "Säg inga hål, under 10, 10 till 19, 20 till 29 eller över 30.")
+                guard isActive else { return }
+                startListeningForCurrentStep()
+            }
+
+        case .managementNeed:
+            if let need = Self.parseManagementNeed(from: lower) {
+                draft.managementNeed = need
+                lastFeedback = "Åtgärdsbehov: \(need)"
+                await advanceFromCurrentStep(skipped: false)
+            } else {
+                await speak(isPolish ? "Powiedz pilne, wkrótce, przyszłe albo brak." : "Säg akut, snart, framtida eller inget.")
+                guard isActive else { return }
+                startListeningForCurrentStep()
+            }
+
+        case .comment:
+            let declines = ["nej", "nej tack", "inget", "ingen", "ingen kommentar", "nie", "brak", "nic", "no", "none"]
+            let cleaned = lower.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+            if !declines.contains(cleaned) {
+                draft.publicComment = trimmed
+                lastFeedback = "Kommentar sparad"
+            }
+            await advanceFromCurrentStep(skipped: false)
+
+        case .readyForNext:
+            // Any positive cue starts the next tree; negative ends session
+            if matchesAny(lower, ["ja", "nästa", "nytt", "tak", "jeszcze", "kolejne", "yes", "next"]) {
+                await beginNextTree(announceIntro: false)
+            } else {
+                stop()
+            }
+        }
+    }
+
+    // MARK: - TTS & Listening Engine
+
+    private func speak(_ text: String) async {
+        stopListeningOnly()
+        phase = .speaking(text)
+
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playAndRecord, mode: .spokenAudio, options: [.defaultToSpeaker, .allowBluetoothHFP, .duckOthers])
+        try? session.setActive(true)
+
+        let utterance = AVSpeechUtterance(string: text)
+        utterance.voice = AVSpeechSynthesisVoice(language: localeIdentifier)
+            ?? AVSpeechSynthesisVoice(language: "sv-SE")
+        utterance.rate = 0.51
+
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            speechContinuation = continuation
+            synthesizer.speak(utterance)
+        }
+        // Small acoustic settle pause so speaker echo dies before mic opens
+        try? await Task.sleep(for: .milliseconds(200))
+    }
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        Task { @MainActor in self.resumeSpeechWaiter() }
+    }
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+        Task { @MainActor in self.resumeSpeechWaiter() }
+    }
+
+    private func resumeSpeechWaiter() {
+        let cont = speechContinuation
+        speechContinuation = nil
+        cont?.resume()
+    }
+
+    private func startListeningForCurrentStep() {
+        guard isActive else { return }
+        stopListeningOnly()
+
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker, .allowBluetoothHFP])
+            try session.setActive(true)
+        } catch {
+            lastFeedback = "Mikrofonfel: \(error.localizedDescription)"
+            return
+        }
+
+        let recognizer = SFSpeechRecognizer(locale: Locale(identifier: localeIdentifier))
+            ?? SFSpeechRecognizer(locale: Locale(identifier: "sv-SE"))
+        guard let recognizer, recognizer.isAvailable else {
+            lastFeedback = "Taligenkänning inte tillgänglig."
+            return
+        }
+
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.shouldReportPartialResults = true
+        request.contextualStrings = contextualHints(for: currentStep)
+        recognitionRequest = request
+
+        let inputNode = audioEngine.inputNode
+        let format = inputNode.outputFormat(forBus: 0)
+        inputNode.removeTap(onBus: 0)
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+            request.append(buffer)
+        }
+
+        audioEngine.prepare()
+        do {
+            try audioEngine.start()
+            phase = .listening
+        } catch {
+            lastFeedback = "Kunde inte starta ljudmotor."
+            stopListeningOnly()
+            return
+        }
+
+        // Wait up to 11 seconds for user to begin speaking (hands may be busy measuring!)
+        noSpeechTimer = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(11.0))
+            guard let self, self.phase == .listening, self.liveTranscript.isEmpty else { return }
+            self.stopListeningOnly()
+            await self.askCurrentStep()
+        }
+
+        recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
+            Task { @MainActor in
+                guard let self, self.phase == .listening else { return }
+                if let result {
+                    let text = result.bestTranscription.formattedString
+                    if !text.isEmpty {
+                        self.liveTranscript = text
+                        self.noSpeechTimer?.cancel()
+                        self.silenceTimer?.cancel()
+                        self.silenceTimer = Task { @MainActor [weak self] in
+                            try? await Task.sleep(for: .seconds(2.1))
+                            guard let self, self.phase == .listening else { return }
+                            let captured = self.liveTranscript
+                            self.stopListeningOnly()
+                            await self.handleUtterance(captured)
+                        }
+                    }
+                    if result.isFinal {
+                        let captured = self.liveTranscript
+                        self.stopListeningOnly()
+                        await self.handleUtterance(captured)
+                    }
+                } else if error != nil {
+                    let captured = self.liveTranscript
+                    self.stopListeningOnly()
+                    if !captured.isEmpty {
+                        await self.handleUtterance(captured)
+                    } else if self.isActive {
+                        await self.askCurrentStep()
+                    }
+                }
+            }
+        }
+    }
+
+    private func stopListeningOnly() {
+        silenceTimer?.cancel()
+        silenceTimer = nil
+        noSpeechTimer?.cancel()
+        noSpeechTimer = nil
+        if audioEngine.isRunning {
+            audioEngine.stop()
+            audioEngine.inputNode.removeTap(onBus: 0)
+        }
+        recognitionRequest?.endAudio()
+        recognitionRequest = nil
+        recognitionTask?.cancel()
+        recognitionTask = nil
+    }
+
+    private func contextualHints(for step: Step) -> [String] {
+        let globals = ["hoppa över", "nästa träd", "avsluta", "upprepa", "pomiń", "następne drzewo", "zakończ"]
+        switch step {
+        case .species:
+            return globals + ["Skogsek", "Ask", "Skogslind", "Skogslönn", "Bok", "Tall", "Gran", "Skogsalm", "Klibbal", "Asp", "Sälg", "Oxel", "Vårtbjörk", "Avenbok", "Hästkastanj", "Rönn", "dąb", "jesion", "lipa", "klon", "buk", "sosna", "świerk"]
+        case .circumference:
+            return globals + ["centimeter", "150", "200", "250", "300", "320", "350", "400", "450", "500"]
+        case .treeStatus:
+            return globals + ["Levande", "Dött stående", "Dött liggande", "Träd saknas", "żywe", "martwe stojące", "martwe leżące"]
+        case .vitality:
+            return globals + ["procent", "100", "90", "80", "70", "60", "50", "40", "30", "20", "10"]
+        case .hollowStage:
+            return globals + ["Inga hål synliga", "inga hål", "under 10", "10 till 19", "20 till 29", "över 30", "brak dziupli"]
+        case .managementNeed:
+            return globals + ["Akut", "Snart", "Framtida", "Inget", "pilne", "wkrótce", "przyszłe", "brak"]
+        case .comment:
+            return globals + ["nej", "inget", "nie", "brak"]
+        case .readyForNext:
+            return globals + ["ja", "nej", "tak", "nie"]
+        }
+    }
+
+    // MARK: - Parsing Helpers (Swedish & Polish Spoken Numbers & Enums)
+
+    private func matchesAny(_ text: String, _ phrases: [String]) -> Bool {
+        phrases.contains { text.contains($0) }
+    }
+
+    static func parseHollowStage(from lower: String) -> String? {
+        if lower.contains("inga") || lower.contains("inget hål") || lower.contains("nej") || lower.contains("brak") || lower.contains("bez") || lower == "0" || lower.contains("noll") {
+            return "Inga hål synliga"
+        }
+        if lower.contains("över 30") || lower.contains("over 30") || lower.contains("minst 30") || lower.contains("powyżej 30") || lower.contains("stort") {
+            return "Ingångshål >= 30 cm i diameter"
+        }
+        if lower.contains("under 10") || lower.contains("mindre än 10") || lower.contains("poniżej 10") || lower.contains("litet") || lower.contains("mał") {
+            return "Ingångshål <10 cm i diameter"
+        }
+        if let n = parseNumber(from: lower) {
+            if n == 0 { return "Inga hål synliga" }
+            if n < 10 { return "Ingångshål <10 cm i diameter" }
+            if n <= 19 { return "Ingångshål 10-19 cm i diameter" }
+            if n <= 29 { return "Ingångshål 20-29 cm i diameter" }
+            return "Ingångshål >= 30 cm i diameter"
+        }
+        return nil
+    }
+
+    static func parseManagementNeed(from lower: String) -> String? {
+        if lower.contains("akut") || lower.contains("piln") || lower.contains("2 år") || lower.contains("två år") {
+            return "Akut (inom 2 år)"
+        }
+        if lower.contains("snart") || lower.contains("wkrótce") || lower.contains("wkrotce") {
+            return "Snart (inom 3 -10 år)"
+        }
+        if lower.contains("framtida") || lower.contains("framtid") || lower.contains("przyszł") || lower.contains("przysz") {
+            return "Framtida (>10 år)"
+        }
+        if lower.contains("inget") || lower.contains("ingen") || lower.contains("nej") || lower.contains("brak") || lower.contains("nie") {
+            return "Inget"
+        }
+        return nil
+    }
+
+    static func parseNumber(from lower: String) -> Int? {
+        // 1. Direct digits (handles "350", "80%", "3 50" etc.)
+        if let regex = try? NSRegularExpression(pattern: #"\d+"#),
+           let match = regex.firstMatch(in: lower, range: NSRange(location: 0, length: (lower as NSString).length)) {
+            let s = (lower as NSString).substring(with: match.range)
+            if let v = Int(s) { return v }
+        }
+
+        // 2. Spoken Swedish & Polish number words
+        let normalized = lower
+            .replacingOccurrences(of: "hundra", with: " hundra ")
+            .replacingOccurrences(of: "ett hundra", with: "100")
+        let wordMap: [String: Int] = [
+            "noll": 0, "zero": 0,
+            "ett": 1, "en": 1, "jeden": 1,
+            "två": 2, "dwa": 2, "tre": 3, "trzy": 3, "fyra": 4, "cztery": 4,
+            "fem": 5, "pięć": 5, "sex": 6, "sześć": 6, "sju": 7, "siedem": 7,
+            "åtta": 8, "osiem": 8, "nio": 9, "dziewięć": 9,
+            "tio": 10, "dziesięć": 10, "femton": 15, "tjugo": 20, "dwadzieścia": 20,
+            "tjugofem": 25, "trettio": 30, "trzydzieści": 30, "fyrtio": 40, "czterdzieści": 40,
+            "femtio": 50, "pięćdziesiąt": 50, "sextio": 60, "sześćdziesiąt": 60,
+            "sjuttio": 70, "siedemdziesiąt": 70, "åttio": 80, "osiemdziesiąt": 80,
+            "nittio": 90, "dziewięćdziesiąt": 90,
+            "hundra": 100, "sto": 100, "dwieście": 200, "trzysta": 300,
+            "czterysta": 400, "pięćset": 500, "sześćset": 600
+        ]
+
+        let tokens = normalized.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+        var total = 0
+        var current = 0
+        var found = false
+        for tok in tokens {
+            if let v = Int(tok) {
+                current += v
+                found = true
+            } else if tok == "hundra" {
+                current = (current == 0 ? 1 : current) * 100
+                found = true
+            } else if let v = wordMap[tok] {
+                if v >= 100 {
+                    total += current + v
+                    current = 0
+                } else {
+                    current += v
+                }
+                found = true
+            }
+        }
+        return found ? (total + current) : nil
+    }
+}

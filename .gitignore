@@ -28,3 +28,11 @@ output/
 !data/TaxonList.csv
 !data/municipalities.scb.geojson
 !data/municipalities.sample.geojson
+
+# Xcode / iOS build artifacts
+DerivedData/
+.build/
+*.xcuserstate
+xcuserdata/
+*.mobileprovision
+*.p12

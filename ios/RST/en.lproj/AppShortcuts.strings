@@ -1,0 +1,5 @@
+"Rapportera ${applicationName}" = "Report ${applicationName}";
+"Rapportera i ${applicationName}" = "Report in ${applicationName}";
+"Starta röstguide i ${applicationName}" = "Start voice guide in ${applicationName}";
+"Logga i ${applicationName}" = "Log in ${applicationName}";
+"Logga träd i ${applicationName}" = "Log tree in ${applicationName}";
