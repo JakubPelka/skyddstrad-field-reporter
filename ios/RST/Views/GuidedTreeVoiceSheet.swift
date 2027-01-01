@@ -184,7 +184,7 @@ struct GuidedTreeVoiceSheet: View {
     private var phaseSubtitle: String {
         switch session.phase {
         case .listening: return model.isPolish ? "Słucham…" : "Lyssnar…"
-        case .speaking: return model.isPolish ? "Pytam…" : "Ställer fråga…"
+        case .speaking: return model.isPolish ? "Pytam — możesz odpowiedzieć od razu…" : "Ställer fråga — svara direkt när du vill…"
         case .acquiringGPS: return model.isPolish ? "Łapię GPS…" : "Låser GPS…"
         case .saving: return model.isPolish ? "Zapisuję drzewo…" : "Sparar träd…"
         default: return ""
