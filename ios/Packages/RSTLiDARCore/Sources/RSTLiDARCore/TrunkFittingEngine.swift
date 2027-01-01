@@ -4,10 +4,10 @@ import simd
 // MARK: - Height Protocol, Quality, Guidance & Shared 2D/3D Fit Result
 
 public enum MeasurementHeightMode: String, Codable, CaseIterable, Sendable, Identifiable {
-    /// Naturvårdsverket veteran-tree protocol: narrowest suitable single-stem section up to 1.3 m.
-    case narrowestUpTo130cm = "Smalast ≤ 1,3 m"
-    /// Standard forestry DBH at 1.3 m above ground base.
+    /// Standard forestry DBH at 1.3 m above ground base (dendrometric default).
     case dbh130cm = "DBH 1,3 m"
+    /// Naturvårdsverket veteran-tree option: narrowest clear single-stem waist below a fork/burl (0.8–1.3 m).
+    case narrowestUpTo130cm = "Smalast ≤ 1,3 m"
 
     public var id: String { rawValue }
 }
@@ -248,7 +248,7 @@ public enum TrunkFittingEngine {
         targetRayDirection: SIMD3<Float>,
         targetFocusPoint: SIMD3<Float>? = nil,
         cameraPositions: [SIMD3<Float>] = [],
-        heightMode: MeasurementHeightMode = .narrowestUpTo130cm,
+        heightMode: MeasurementHeightMode = .dbh130cm,
         config: Config = Config()
     ) -> TrunkFitResult {
         let totalViewpoints = Set(points.map(\.viewpointIndex)).count
@@ -366,8 +366,9 @@ public enum TrunkFittingEngine {
         case .dbh130cm:
             candidateHeights = [1.30]
         case .narrowestUpTo130cm:
-            // Veteran-tree reporting: evaluate single-stem sections from 0.50 m up to 1.30 m
-            candidateHeights = [0.50, 0.60, 0.70, 0.80, 0.90, 1.00, 1.10, 1.20, 1.30]
+            // Veteran-tree below-fork protocol: evaluate above the root-flare/buttress zone (0.80 m up to 1.30 m).
+            // Below 0.80 m, dendrometric taper widens into buttress/ground clutter and noisy partial arcs should not undercut DBH.
+            candidateHeights = [0.80, 0.90, 1.00, 1.10, 1.20, 1.30]
         }
 
         struct HeightFit {
@@ -525,13 +526,23 @@ public enum TrunkFittingEngine {
 
         // Choose final slice:
         // - For DBH: the 1.30 m slice.
-        // - For narrowest <= 1.3 m: pick the narrowest coherent single-stem section
-        //   (preferring well-covered slices >= 95° over sparse partial arcs, and never rejecting narrower slices just for bark roughness!).
+        // - For narrowest <= 1.3 m: default to 1.30 m (standard dendrometric taper decreases upward!),
+        //   only dropping to a lower waist (0.80–1.20 m) if it is clearly narrower (> 6% smaller radius, e.g. below a fork/burl)
+        //   with at least comparable angular coverage so noisy low partial arcs never falsely undercut DBH.
         let chosen: HeightFit
         if heightMode == .narrowestUpTo130cm {
-            let wellCovered = coherentFits.filter { $0.slice.angularCoverageDegrees >= 95.0 }
-            let pool = wellCovered.isEmpty ? coherentFits : wellCovered
-            chosen = pool.min { $0.slice.radiusMeters < $1.slice.radiusMeters }!
+            if let dbhCandidate = coherentFits.first(where: { abs($0.height - 1.30) < 0.05 }) {
+                let clearlyNarrowerLower = coherentFits.filter { cand in
+                    cand.height < 1.25 &&
+                    cand.slice.radiusMeters < dbhCandidate.slice.radiusMeters * 0.94 &&
+                    cand.slice.angularCoverageDegrees >= min(110.0, dbhCandidate.slice.angularCoverageDegrees - 10.0)
+                }
+                chosen = clearlyNarrowerLower.min { $0.slice.radiusMeters < $1.slice.radiusMeters } ?? dbhCandidate
+            } else {
+                let wellCovered = coherentFits.filter { $0.slice.angularCoverageDegrees >= 95.0 }
+                let pool = wellCovered.isEmpty ? coherentFits : wellCovered
+                chosen = pool.min { $0.slice.radiusMeters < $1.slice.radiusMeters }!
+            }
         } else {
             chosen = coherentFits[0]
         }

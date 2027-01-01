@@ -47,7 +47,7 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
     @Published private(set) var walkedDistanceMeters: Double = 0
     @Published private(set) var elapsedSeconds: Double = 0
     @Published private(set) var timeToFirstEstimateSeconds: Double?
-    @Published var heightMode: MeasurementHeightMode = .narrowestUpTo130cm {
+    @Published var heightMode: MeasurementHeightMode = .dbh130cm {
         didSet {
             heightModeSnapshot = heightMode
             triggerRefitNow()
@@ -90,7 +90,7 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
     private var smoothedMeasHeight: Double?
 
     override init() {
-        self.currentFit = .empty(guidance: .aimAtTrunkAndGround, heightMode: .narrowestUpTo130cm, totalPoints: 0, viewpoints: 0)
+        self.currentFit = .empty(guidance: .aimAtTrunkAndGround, heightMode: .dbh130cm, totalPoints: 0, viewpoints: 0)
         super.init()
     }
 
@@ -422,7 +422,7 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
     }
 
     // Thread-safe shadows of settings for background fitting queue
-    private nonisolated(unsafe) var heightModeSnapshot: MeasurementHeightMode = .narrowestUpTo130cm
+    private nonisolated(unsafe) var heightModeSnapshot: MeasurementHeightMode = .dbh130cm
     private nonisolated(unsafe) var minFilterDiameterCmSnapshot: Double? = TrunkFittingEngine.Config.defaultLowerFilterDiameterCm
 
     private func applyFitUpdate(_ fit: TrunkFitResult) {
