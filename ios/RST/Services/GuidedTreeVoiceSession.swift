@@ -38,29 +38,61 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
             }
         }
 
-        func prompt(isPolish: Bool) -> String {
+        /// Crisp primary prompt spoken immediately (1–2 seconds — experienced users can answer right away
+        /// without listening to the full list of options!).
+        func shortPrompt(isPolish: Bool) -> String {
             if isPolish {
                 switch self {
-                case .species: return "Jaki gatunek drzewa?"
+                case .species: return "Gatunek drzewa?"
                 case .circumference: return "Obwód pnia w centymetrach?"
-                case .treeStatus: return "Stan drzewa? Żywe, martwe stojące czy leżące?"
+                case .treeStatus: return "Stan drzewa?"
                 case .vitality: return "Witalność w procentach?"
-                case .hollowStage: return "Dziuple — jaka jest średnica otworu wejściowego w centymetrach? Brak, poniżej 10, 10 do 19, 20 do 29 czy od 30 centymetrów?"
-                case .managementNeed: return "Potrzeba zabiegów? Pilne, wkrótce, przyszłe czy brak?"
-                case .comment: return "Czy chcesz dodać komentarz?"
-                case .readyForNext: return "Powiedz następne drzewo lub zakończ."
+                case .hollowStage: return "Średnica otworu dziupli w centymetrach?"
+                case .managementNeed: return "Potrzeba zabiegów?"
+                case .comment: return "Dodać komentarz?"
+                case .readyForNext: return "Następne drzewo czy zakończ?"
                 }
             }
             switch self {
             case .species: return "Vilket trädslag?"
             case .circumference: return "Stamomkrets i centimeter?"
-            case .treeStatus: return "Trädstatus? Levande, dött stående eller dött liggande?"
+            case .treeStatus: return "Trädstatus?"
             case .vitality: return "Vitalitet i procent?"
-            case .hollowStage: return "Hålstadium, alltså ingångshålets diameter i centimeter? Inga hål, under 10 centimeter, 10 till 19, 20 till 29 eller minst 30 centimeter?"
-            case .managementNeed: return "Åtgärdsbehov? Akut, snart, framtida eller inget?"
+            case .hollowStage: return "Hålstadium, ingångshålets diameter i centimeter?"
+            case .managementNeed: return "Åtgärdsbehov?"
             case .comment: return "Vill du lägga till kommentar?"
-            case .readyForNext: return "Säg nästa träd eller avsluta."
+            case .readyForNext: return "Nästa träd eller avsluta?"
             }
+        }
+
+        /// Helpful options reminder spoken automatically ONLY if the user pauses silently (~3 s) without answering.
+        func optionsHint(isPolish: Bool) -> String? {
+            if isPolish {
+                switch self {
+                case .species: return nil
+                case .circumference: return nil
+                case .treeStatus: return "Żywe, martwe stojące, martwe leżące czy brak drzewa?"
+                case .vitality: return "Od zera do stu procent."
+                case .hollowStage: return "Brak dziupli, poniżej 10, 10 do 19, 20 do 29 czy od 30 centymetrów?"
+                case .managementNeed: return "Pilne, wkrótce, przyszłe czy brak?"
+                case .comment: return "Powiedz komentarz albo nie."
+                case .readyForNext: return nil
+                }
+            }
+            switch self {
+            case .species: return nil
+            case .circumference: return nil
+            case .treeStatus: return "Levande, dött stående, dött liggande eller träd saknas?"
+            case .vitality: return "Noll till hundra procent."
+            case .hollowStage: return "Inga hål, under 10, 10 till 19, 20 till 29 eller minst 30 centimeter?"
+            case .managementNeed: return "Akut, snart, framtida eller inget?"
+            case .comment: return "Säg en kommentar eller nej."
+            case .readyForNext: return nil
+            }
+        }
+
+        func prompt(isPolish: Bool) -> String {
+            shortPrompt(isPolish: isPolish)
         }
     }
 
@@ -89,6 +121,7 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
     private var recognitionTask: SFSpeechRecognitionTask?
     private var speechContinuation: CheckedContinuation<Void, Never>?
     private var silenceTimer: Task<Void, Never>?
+    private var optionsHintTimer: Task<Void, Never>?
     private var noSpeechTimer: Task<Void, Never>?
     private var gpsPrewarmTask: Task<Void, Never>?
     private var isSpeakingPrompt: Bool = false
@@ -96,6 +129,8 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
     private var activePromptSpokenLower: String = ""
     private var promptStartedAt: Date = .distantPast
     private var isHandlingUtterance: Bool = false
+    private var listeningGeneration: Int = 0
+    private var hasSpokenOptionsForCurrentStep: Bool = false
 
     private static var debugLogURL: URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -207,6 +242,18 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
         Task { await askCurrentStep(prefix: isPolish ? "Popraw: \(step.title)." : "Ändra \(step.title.lowercased()).") }
     }
 
+    func manualInterruptAndListenNow() {
+        guard isActive else { return }
+        vLog("manualInterruptAndListenNow")
+        if synthesizer.isSpeaking {
+            activeUtteranceID = nil
+            synthesizer.stopSpeaking(at: .immediate)
+        }
+        isSpeakingPrompt = false
+        resumeSpeechWaiter()
+        startListeningForCurrentStep(allowWhileSpeaking: false)
+    }
+
     func manualNextTree() {
         stopListeningOnly()
         if synthesizer.isSpeaking {
@@ -261,9 +308,7 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
         }
 
         if announceIntro {
-            let intro = isPolish
-                ? "Tryb głosowy drzew. Możesz odpowiadać już w trakcie pytania."
-                : "Röstguide startad. Du kan svara direkt medan frågan läses upp."
+            let intro = isPolish ? "Start." : "Röstguide."
             await askCurrentStep(prefix: intro)
         } else {
             await askCurrentStep()
@@ -274,15 +319,14 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
         guard isActive else { return }
         liveTranscript = ""
         isHandlingUtterance = false
-        let question = currentStep.prompt(isPolish: isPolish)
+        hasSpokenOptionsForCurrentStep = false
+        let question = currentStep.shortPrompt(isPolish: isPolish)
         let spoken = if let prefix, !prefix.isEmpty {
             "\(prefix) \(question)"
         } else {
             question
         }
-        // Start simultaneous barge-in listening + TTS so experienced users can answer immediately
-        // without waiting for all options to finish!
-        speakWithBargeInListening(spoken)
+        await speakPromptThenListen(spoken)
     }
 
     private func goBackToPreviousStep() async {
@@ -373,10 +417,11 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
         let confirmation = await saveCurrentDraftIfMeaningful()
         guard isActive else { return }
         currentStep = .readyForNext
+        hasSpokenOptionsForCurrentStep = true
         let prompt = isPolish
-            ? "\(confirmation) Powiedz następne drzewo lub zakończ."
-            : "\(confirmation) Säg nästa träd eller avsluta."
-        speakWithBargeInListening(prompt)
+            ? "\(confirmation) Następne drzewo czy zakończ?"
+            : "\(confirmation) Nästa träd eller avsluta?"
+        await speakPromptThenListen(prompt)
     }
 
     @discardableResult
@@ -485,8 +530,7 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
                     await advanceFromCurrentStep(skipped: false, spokenEcho: "\(draft.species).")
                 }
             } else {
-                // Re-ask with barge-in listening so user can immediately respond
-                speakWithBargeInListening(isPolish ? "Nie rozpoznałem gatunku. Powtórz lub powiedz pomiń." : "Uppfattade inte trädslaget. Säg igen eller hoppa över.")
+                await speakPromptThenListen(isPolish ? "Nie rozpoznałem gatunku. Powtórz lub pomiń." : "Uppfattade inte trädslaget. Säg igen eller hoppa över.")
             }
 
         case .circumference:
@@ -495,7 +539,7 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
                 lastFeedback = "Stamomkrets: \(cm) cm"
                 await advanceFromCurrentStep(skipped: false, spokenEcho: "\(cm) centimeter.")
             } else {
-                speakWithBargeInListening(isPolish ? "Podaj liczbę w centymetrach lub powiedz pomiń." : "Säg omkrets i centimeter, eller hoppa över.")
+                await speakPromptThenListen(isPolish ? "Podaj liczbę w centymetrach lub pomiń." : "Säg omkrets i centimeter, eller hoppa över.")
             }
 
         case .treeStatus:
@@ -508,7 +552,7 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
             } else if lower.contains("levande") || lower.contains("żyw") {
                 draft.treeStatus = "Levande"
             } else {
-                speakWithBargeInListening(isPolish ? "Powiedz żywe, martwe stojące, leżące lub pomiń." : "Säg levande, dött stående, dött liggande eller hoppa över.")
+                await speakPromptThenListen(isPolish ? "Żywe, martwe stojące, leżące czy pomiń?" : "Levande, dött stående, dött liggande eller hoppa över?")
                 return
             }
             lastFeedback = "Status: \(draft.treeStatus)"
@@ -520,7 +564,7 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
                 lastFeedback = "Vitalitet: \(pct)%"
                 await advanceFromCurrentStep(skipped: false, spokenEcho: "\(pct) procent.")
             } else {
-                speakWithBargeInListening(isPolish ? "Podaj procent od 0 do 100 lub powiedz pomiń." : "Säg en siffra mellan 0 och 100, eller hoppa över.")
+                await speakPromptThenListen(isPolish ? "Podaj procent od 0 do 100 lub pomiń." : "Säg 0 till 100 procent, eller hoppa över.")
             }
 
         case .hollowStage:
@@ -529,7 +573,7 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
                 lastFeedback = "Hålstadium: \(stage)"
                 await advanceFromCurrentStep(skipped: false, spokenEcho: "\(stage).")
             } else {
-                speakWithBargeInListening(isPolish ? "Podaj średnicę otworu dziupli w centymetrach: brak dziupli, poniżej 10, 10 do 19, 20 do 29 lub powyżej 30." : "Säg ingångshålets diameter i centimeter: inga hål, under 10, 10 till 19, 20 till 29 eller minst 30 centimeter.")
+                await speakPromptThenListen(isPolish ? "Średnica otworu w centymetrach: brak, poniżej 10, 10 do 19, 20 do 29 czy od 30?" : "Ingångshålets diameter: inga hål, under 10, 10 till 19, 20 till 29 eller minst 30 centimeter?")
             }
 
         case .managementNeed:
@@ -538,7 +582,7 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
                 lastFeedback = "Åtgärdsbehov: \(need)"
                 await advanceFromCurrentStep(skipped: false, spokenEcho: "\(need).")
             } else {
-                speakWithBargeInListening(isPolish ? "Powiedz pilne, wkrótce, przyszłe albo brak." : "Säg akut, snart, framtida eller inget.")
+                await speakPromptThenListen(isPolish ? "Pilne, wkrótce, przyszłe albo brak?" : "Akut, snart, framtida eller inget?")
             }
 
         case .comment:
@@ -560,39 +604,48 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
         }
     }
 
-    // MARK: - Simultaneous TTS + Barge-In Listening Engine (Duplex AudioSession + Software Echo Guard)
+    // MARK: - Smart Duplex Voice Engine (Zero-Echo Speakerphone + True Barge-In on Headphones/AirPods)
 
-    /// Configures full-duplex voice-chat audio session (without VoiceProcessingIO on AVAudioEngine,
-    /// which can stall engine restarts on iOS) so TTS and SpeechRecognizer coexist cleanly.
-    private func configureDuplexVoiceSession() throws {
+    /// Returns true when audio output goes to headphones / AirPods / Bluetooth (no speaker-to-mic acoustic coupling!).
+    private func isUsingHeadphonesOrBluetooth() -> Bool {
+        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+        return outputs.contains {
+            $0.portType != .builtInReceiver && $0.portType != .builtInSpeaker
+        }
+    }
+
+    private func configureAudioSession(forSpeaking: Bool) throws {
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(
             .playAndRecord,
-            mode: .voiceChat,
+            mode: forSpeaking ? .spokenAudio : .measurement,
             options: [.defaultToSpeaker, .allowBluetoothHFP]
         )
         try session.setActive(true)
-        let hasExternalOutput = session.currentRoute.outputs.contains {
-            $0.portType != .builtInReceiver && $0.portType != .builtInSpeaker
-        }
-        if !hasExternalOutput {
+        if !isUsingHeadphonesOrBluetooth() {
             try? session.overrideOutputAudioPort(.speaker)
         }
     }
 
-    /// Blocking speech used only for final exit confirmations.
+    /// Blocking speech used for clean speakerphone prompts & final confirmations.
     private func speak(_ text: String) async {
         stopListeningOnly()
+        activeUtteranceID = nil
+        if synthesizer.isSpeaking {
+            synthesizer.stopSpeaking(at: .immediate)
+        }
+        resumeSpeechWaiter()
+
         isSpeakingPrompt = true
         phase = .speaking(text)
         vLog("speak(blocking): \(text)")
 
-        try? configureDuplexVoiceSession()
+        try? configureAudioSession(forSpeaking: true)
 
         let utterance = AVSpeechUtterance(string: text)
         utterance.voice = AVSpeechSynthesisVoice(language: localeIdentifier)
             ?? AVSpeechSynthesisVoice(language: "sv-SE")
-        utterance.rate = 0.52
+        utterance.rate = 0.54
         utterance.volume = 1.0
         activeUtteranceID = ObjectIdentifier(utterance)
 
@@ -601,47 +654,48 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
             synthesizer.speak(utterance)
         }
         isSpeakingPrompt = false
-        try? await Task.sleep(for: .milliseconds(150))
+        // Brief acoustic settle so built-in speaker reverb dies completely before mic opens
+        try? await Task.sleep(for: .milliseconds(180))
     }
 
-    /// Speaks the prompt while simultaneously listening for user barge-in!
-    /// The moment the user starts answering (e.g. "Levande", "Inga hål", "350", "Tillbaka"),
-    /// TTS stops immediately and captures their answer without forcing them to listen to all options.
-    private func speakWithBargeInListening(_ text: String) {
+    /// Smart prompt runner:
+    /// - **Headphones / AirPods / Meta Glasses:** true full-duplex barge-in (mic opens immediately while TTS speaks, zero acoustic echo!).
+    /// - **iPhone Speakerphone:** speaks the crisp 1-second core question (NO rambling list of options!) and opens the mic right away
+    ///   with ZERO self-echo! If the user pauses silently for 3.2 s and the step has options, automatically reads the options hint!
+    private func speakPromptThenListen(_ text: String) async {
         guard isActive else { return }
-        vLog("speakWithBargeIn: \(text)")
-        stopListeningOnly()
-        activeUtteranceID = nil
-        if synthesizer.isSpeaking {
-            synthesizer.stopSpeaking(at: .immediate)
-        }
-        resumeSpeechWaiter()
-
         liveTranscript = ""
         isHandlingUtterance = false
-        activePromptSpokenLower = normalizeForEchoCheck(text)
-        promptStartedAt = Date()
-        isSpeakingPrompt = true
-        phase = .speaking(text)
 
-        do {
-            try configureDuplexVoiceSession()
-        } catch {
-            vLog("ERROR configureDuplexVoiceSession: \(error.localizedDescription)")
-            lastFeedback = "Mikrofonfel: \(error.localizedDescription)"
-            return
+        try? configureAudioSession(forSpeaking: true)
+        if isUsingHeadphonesOrBluetooth() {
+            // True simultaneous barge-in on headphones/AirPods (zero speaker-to-mic echo!)
+            vLog("speakPromptThenListen(HEADPHONES barge-in): \(text)")
+            stopListeningOnly()
+            activeUtteranceID = nil
+            if synthesizer.isSpeaking { synthesizer.stopSpeaking(at: .immediate) }
+            resumeSpeechWaiter()
+
+            activePromptSpokenLower = normalizeForEchoCheck(text)
+            promptStartedAt = Date()
+            isSpeakingPrompt = true
+            phase = .speaking(text)
+
+            startListeningForCurrentStep(allowWhileSpeaking: true)
+
+            let utterance = AVSpeechUtterance(string: text)
+            utterance.voice = AVSpeechSynthesisVoice(language: localeIdentifier)
+                ?? AVSpeechSynthesisVoice(language: "sv-SE")
+            utterance.rate = 0.54
+            utterance.volume = 1.0
+            activeUtteranceID = ObjectIdentifier(utterance)
+            synthesizer.speak(utterance)
+        } else {
+            // Crisp 1-second question on speakerphone -> mic opens cleanly with ZERO self-echo!
+            await speak(text)
+            guard isActive else { return }
+            startListeningForCurrentStep(allowWhileSpeaking: false)
         }
-
-        // Open mic & speech recognizer IMMEDIATELY before speaking so barge-in works from syllable 1
-        startListeningForCurrentStep(allowWhileSpeaking: true)
-
-        let utterance = AVSpeechUtterance(string: text)
-        utterance.voice = AVSpeechSynthesisVoice(language: localeIdentifier)
-            ?? AVSpeechSynthesisVoice(language: "sv-SE")
-        utterance.rate = 0.52
-        utterance.volume = 1.0
-        activeUtteranceID = ObjectIdentifier(utterance)
-        synthesizer.speak(utterance)
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
@@ -650,12 +704,13 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
             guard self.activeUtteranceID == uid else { return }
             self.activeUtteranceID = nil
             self.vLog("TTS didFinish")
+            let wasBlocking = (self.speechContinuation != nil)
             self.resumeSpeechWaiter()
             if self.isSpeakingPrompt {
                 self.isSpeakingPrompt = false
-                if self.isActive && !self.isHandlingUtterance {
+                if !wasBlocking && self.isActive && !self.isHandlingUtterance {
                     self.phase = .listening
-                    self.scheduleNoSpeechTimeout()
+                    self.scheduleOptionsHintAndTimeout()
                 }
             }
         }
@@ -664,10 +719,7 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
         let uid = ObjectIdentifier(utterance)
         Task { @MainActor in
-            guard self.activeUtteranceID == uid else {
-                self.vLog("TTS didCancel (stale utterance ignored)")
-                return
-            }
+            guard self.activeUtteranceID == uid else { return }
             self.activeUtteranceID = nil
             self.vLog("TTS didCancel (active)")
             self.isSpeakingPrompt = false
@@ -681,12 +733,27 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
         cont?.resume()
     }
 
-    private func scheduleNoSpeechTimeout() {
+    private func scheduleOptionsHintAndTimeout() {
+        optionsHintTimer?.cancel()
         noSpeechTimer?.cancel()
-        // Wait up to 11 seconds AFTER prompt finishes for user to begin speaking
+
+        // If user pauses 3.2 s without speaking on a multiple-choice step, automatically offer the options reminder!
+        if !hasSpokenOptionsForCurrentStep, let hint = currentStep.optionsHint(isPolish: isPolish) {
+            optionsHintTimer = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(3.2))
+                guard let self, self.isActive, !self.isHandlingUtterance,
+                      self.phase == .listening, self.liveTranscript.isEmpty else { return }
+                self.hasSpokenOptionsForCurrentStep = true
+                self.vLog("auto options hint: \(hint)")
+                await self.speakPromptThenListen(hint)
+            }
+        }
+
+        // Wait up to 12 seconds total before gently re-asking
         noSpeechTimer = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(11.0))
-            guard let self, self.isActive, !self.isHandlingUtterance, self.liveTranscript.isEmpty else { return }
+            try? await Task.sleep(for: .seconds(12.0))
+            guard let self, self.isActive, !self.isHandlingUtterance,
+                  self.phase == .listening, self.liveTranscript.isEmpty else { return }
             self.vLog("noSpeechTimeout -> re-asking")
             self.stopListeningOnly()
             await self.askCurrentStep()
@@ -696,9 +763,10 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
     private func startListeningForCurrentStep(allowWhileSpeaking: Bool = false) {
         guard isActive else { return }
         stopListeningOnly()
+        let myGen = listeningGeneration
 
         do {
-            try configureDuplexVoiceSession()
+            try configureAudioSession(forSpeaking: allowWhileSpeaking)
         } catch {
             vLog("ERROR session in startListening: \(error.localizedDescription)")
             lastFeedback = "Mikrofonfel: \(error.localizedDescription)"
@@ -732,10 +800,10 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
         audioEngine.prepare()
         do {
             try audioEngine.start()
-            vLog("audioEngine started (allowWhileSpeaking=\(allowWhileSpeaking), sr=\(Int(format.sampleRate)))")
+            vLog("audioEngine started (gen=\(myGen), bargeIn=\(allowWhileSpeaking), sr=\(Int(format.sampleRate)))")
             if !allowWhileSpeaking {
                 phase = .listening
-                scheduleNoSpeechTimeout()
+                scheduleOptionsHintAndTimeout()
             }
         } catch {
             vLog("ERROR audioEngine.start: \(error.localizedDescription)")
@@ -746,7 +814,8 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
 
         recognitionTask = AudioSpeechBridge.startRecognitionTask(recognizer: recognizer, request: request) { [weak self] text, isFinal, error in
             Task { @MainActor in
-                guard let self, self.isActive, !self.isHandlingUtterance else { return }
+                // Generation guard: 100% eliminates stale callbacks from cancelled prior SFSpeechRecognitionTasks!
+                guard let self, self.isActive, !self.isHandlingUtterance, self.listeningGeneration == myGen else { return }
                 let canAccept = (self.phase == .listening || self.isSpeakingPrompt)
                 guard canAccept else { return }
 
@@ -755,16 +824,12 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
                     if !trimmed.isEmpty {
                         if self.isSpeakingPrompt {
                             let elapsed = Date().timeIntervalSince(self.promptStartedAt)
-                            if elapsed < 0.35 {
-                                self.vLog("ignored early speech (\(String(format: "%.2f", elapsed))s): '\(trimmed)'")
-                                return
-                            }
+                            if elapsed < 0.30 { return }
                             if self.looksLikePromptEcho(trimmed) {
                                 self.vLog("ignored prompt echo: '\(trimmed)'")
                                 return
                             }
-                            // Genuine user barge-in detected -> silence TTS immediately!
-                            self.vLog("BARGE-IN accepted: '\(trimmed)'")
+                            self.vLog("BARGE-IN (gen=\(myGen)): '\(trimmed)'")
                             self.isSpeakingPrompt = false
                             self.activeUtteranceID = nil
                             if self.synthesizer.isSpeaking {
@@ -772,17 +837,18 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
                             }
                             self.phase = .listening
                         } else {
-                            self.vLog("transcript (final=\(isFinal)): '\(trimmed)'")
+                            self.vLog("transcript (gen=\(myGen), final=\(isFinal)): '\(trimmed)'")
                         }
 
                         self.liveTranscript = trimmed
+                        self.optionsHintTimer?.cancel()
                         self.noSpeechTimer?.cancel()
                         self.silenceTimer?.cancel()
                         self.silenceTimer = Task { @MainActor [weak self] in
-                            try? await Task.sleep(for: .seconds(1.65))
-                            guard let self, self.isActive, !self.isHandlingUtterance else { return }
+                            try? await Task.sleep(for: .seconds(1.60))
+                            guard let self, self.isActive, !self.isHandlingUtterance, self.listeningGeneration == myGen else { return }
                             let captured = self.liveTranscript
-                            self.vLog("silence commit: '\(captured)'")
+                            self.vLog("silence commit (gen=\(myGen)): '\(captured)'")
                             self.isHandlingUtterance = true
                             self.stopListeningOnly()
                             await self.handleUtterance(captured)
@@ -790,13 +856,13 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
                     }
                     if isFinal && !self.liveTranscript.isEmpty {
                         let captured = self.liveTranscript
-                        self.vLog("isFinal commit: '\(captured)'")
+                        self.vLog("isFinal commit (gen=\(myGen)): '\(captured)'")
                         self.isHandlingUtterance = true
                         self.stopListeningOnly()
                         await self.handleUtterance(captured)
                     }
                 } else if let error {
-                    self.vLog("recognition error (speaking=\(self.isSpeakingPrompt)): \(error.localizedDescription)")
+                    self.vLog("recognition error (gen=\(myGen), speaking=\(self.isSpeakingPrompt)): \(error.localizedDescription)")
                     guard !self.isSpeakingPrompt else { return }
                     let captured = self.liveTranscript
                     self.stopListeningOnly()
@@ -844,8 +910,11 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
     }
 
     private func stopListeningOnly() {
+        listeningGeneration &+= 1
         silenceTimer?.cancel()
         silenceTimer = nil
+        optionsHintTimer?.cancel()
+        optionsHintTimer = nil
         noSpeechTimer?.cancel()
         noSpeechTimer = nil
         if audioEngine.isRunning {

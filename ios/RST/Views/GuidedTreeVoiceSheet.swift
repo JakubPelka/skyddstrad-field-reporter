@@ -35,21 +35,35 @@ struct GuidedTreeVoiceSheet: View {
                         .foregroundStyle(.secondary)
                 }
 
-                // Active prompt + live mic visual
+                // Active prompt + live mic visual (tap circle to interrupt speech & answer immediately!)
                 VStack(spacing: 12) {
-                    ZStack {
-                        Circle()
-                            .fill(phaseColor.opacity(0.18))
-                            .frame(width: 84, height: 84)
-                        Image(systemName: phaseIcon)
-                            .font(.system(size: 34, weight: .semibold))
-                            .foregroundStyle(phaseColor)
-                            .symbolEffect(.pulse, isActive: session.phase == .listening)
+                    Button {
+                        if case .speaking = session.phase {
+                            session.manualInterruptAndListenNow()
+                        }
+                    } label: {
+                        ZStack {
+                            Circle()
+                                .fill(phaseColor.opacity(0.18))
+                                .frame(width: 84, height: 84)
+                            Image(systemName: phaseIcon)
+                                .font(.system(size: 34, weight: .semibold))
+                                .foregroundStyle(phaseColor)
+                                .symbolEffect(.pulse, isActive: session.phase == .listening)
+                        }
                     }
+                    .buttonStyle(.plain)
 
                     Text(session.currentStep.prompt(isPolish: model.isPolish))
                         .font(.title3.weight(.bold))
                         .multilineTextAlignment(.center)
+
+                    if let hint = session.currentStep.optionsHint(isPolish: model.isPolish) {
+                        Text(hint)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
 
                     if !session.liveTranscript.isEmpty {
                         Text("”\(session.liveTranscript)”")
@@ -184,7 +198,7 @@ struct GuidedTreeVoiceSheet: View {
     private var phaseSubtitle: String {
         switch session.phase {
         case .listening: return model.isPolish ? "Słucham…" : "Lyssnar…"
-        case .speaking: return model.isPolish ? "Pytam — możesz odpowiedzieć od razu…" : "Ställer fråga — svara direkt när du vill…"
+        case .speaking: return model.isPolish ? "Pytam… (dotknij koła lub mów w słuchawkach)" : "Frågar… (tryck på ikonen eller svara direkt i hörlurar)"
         case .acquiringGPS: return model.isPolish ? "Łapię GPS…" : "Låser GPS…"
         case .saving: return model.isPolish ? "Zapisuję drzewo…" : "Sparar träd…"
         default: return ""
