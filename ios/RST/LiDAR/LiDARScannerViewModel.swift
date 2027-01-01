@@ -114,12 +114,11 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
             cameraPermissionDenied = true
             return
         case .notDetermined:
-            AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
-                Task { @MainActor in
-                    guard let self else { return }
-                    self.cameraPermissionDenied = !granted
-                    if granted { self.runARSession() }
-                }
+            Task { @MainActor [weak self] in
+                let granted = await AVCaptureDevice.requestAccess(for: .video)
+                guard let self else { return }
+                self.cameraPermissionDenied = !granted
+                if granted { self.runARSession() }
             }
         case .authorized:
             cameraPermissionDenied = false

@@ -113,16 +113,22 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
         self.isActive = true
         self.lastFeedback = ""
 
-        SFSpeechRecognizer.requestAuthorization { [weak self] status in
-            Task { @MainActor in
-                guard let self else { return }
-                guard status == .authorized else {
-                    self.lastFeedback = "Taligenkänning krävs i iOS-inställningar."
-                    self.stop()
-                    return
-                }
-                await self.beginNextTree(announceIntro: true)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let status = await AudioSpeechBridge.requestSpeechAuthorization()
+            guard status == .authorized else {
+                self.lastFeedback = "Taligenkänning krävs i iOS-inställningar."
+                self.stop()
+                return
             }
+            let micGranted = await AudioSpeechBridge.requestMicrophonePermission()
+            guard micGranted else {
+                self.lastFeedback = "Mikrofonåtkomst krävs i iOS-inställningar."
+                self.stop()
+                return
+            }
+            guard self.isActive else { return }
+            await self.beginNextTree(announceIntro: true)
         }
     }
 
@@ -536,10 +542,12 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
 
         let inputNode = audioEngine.inputNode
         let format = inputNode.outputFormat(forBus: 0)
-        inputNode.removeTap(onBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
-            request.append(buffer)
+        guard format.sampleRate > 0, format.channelCount > 0 else {
+            lastFeedback = "Mikrofonens ljudformat ej redo."
+            stopListeningOnly()
+            return
         }
+        AudioSpeechBridge.installTap(on: inputNode, format: format, request: request)
 
         audioEngine.prepare()
         do {
@@ -559,11 +567,10 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
             await self.askCurrentStep()
         }
 
-        recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
+        recognitionTask = AudioSpeechBridge.startRecognitionTask(recognizer: recognizer, request: request) { [weak self] text, isFinal, error in
             Task { @MainActor in
                 guard let self, self.phase == .listening else { return }
-                if let result {
-                    let text = result.bestTranscription.formattedString
+                if let text {
                     if !text.isEmpty {
                         self.liveTranscript = text
                         self.noSpeechTimer?.cancel()
@@ -576,7 +583,7 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
                             await self.handleUtterance(captured)
                         }
                     }
-                    if result.isFinal {
+                    if isFinal {
                         let captured = self.liveTranscript
                         self.stopListeningOnly()
                         await self.handleUtterance(captured)

@@ -182,13 +182,12 @@ struct TreePhotosCard: View {
         case .authorized:
             showCamera = true
         case .notDetermined:
-            AVCaptureDevice.requestAccess(for: .video) { granted in
-                Task { @MainActor in
-                    if granted {
-                        showCamera = true
-                    } else {
-                        cameraPermissionAlert = true
-                    }
+            Task { @MainActor in
+                let granted = await AVCaptureDevice.requestAccess(for: .video)
+                if granted {
+                    showCamera = true
+                } else {
+                    cameraPermissionAlert = true
                 }
             }
         case .denied, .restricted:

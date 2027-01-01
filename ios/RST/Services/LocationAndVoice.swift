@@ -116,6 +116,45 @@ final class RSTLocationManager: NSObject, ObservableObject, CLLocationManagerDel
     }
 }
 
+/// Non-isolated Swift 6 bridge for Apple Speech & Audio ObjC callbacks that execute on background
+/// TCC/CoreAudio queues (prevents Swift 6 `_dispatch_assert_queue_fail` crashes inside `@MainActor` classes).
+enum AudioSpeechBridge {
+    static func requestSpeechAuthorization() async -> SFSpeechRecognizerAuthorizationStatus {
+        await withCheckedContinuation { cont in
+            SFSpeechRecognizer.requestAuthorization { status in
+                cont.resume(returning: status)
+            }
+        }
+    }
+
+    static func requestMicrophonePermission() async -> Bool {
+        await AVAudioApplication.requestRecordPermission()
+    }
+
+    static func installTap(
+        on inputNode: AVAudioInputNode,
+        format: AVAudioFormat,
+        request: SFSpeechAudioBufferRecognitionRequest
+    ) {
+        inputNode.removeTap(onBus: 0)
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+            request.append(buffer)
+        }
+    }
+
+    static func startRecognitionTask(
+        recognizer: SFSpeechRecognizer,
+        request: SFSpeechAudioBufferRecognitionRequest,
+        onEvent: @escaping @Sendable (String?, Bool, Error?) -> Void
+    ) -> SFSpeechRecognitionTask {
+        recognizer.recognitionTask(with: request) { result, error in
+            let text = result?.bestTranscription.formattedString
+            let isFinal = result?.isFinal ?? false
+            onEvent(text, isFinal, error)
+        }
+    }
+}
+
 // MARK: - Voice Quick-Fill Helper (Swedish & Polish Tree Dictation)
 
 @MainActor
@@ -128,32 +167,38 @@ final class TreeVoiceHelper: ObservableObject {
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
     private var silenceTimer: Task<Void, Never>?
+    private var onFinishedCallback: ((String) -> Void)?
 
     func toggleListening(localeIdentifier: String, onFinished: @escaping (String) -> Void) {
+        self.onFinishedCallback = onFinished
         if isListening {
-            stopListening(onFinished: onFinished)
+            stopListening()
         } else {
-            startListening(localeIdentifier: localeIdentifier, onFinished: onFinished)
+            startListening(localeIdentifier: localeIdentifier)
         }
     }
 
-    func startListening(localeIdentifier: String, onFinished: @escaping (String) -> Void) {
+    func startListening(localeIdentifier: String) {
         errorText = nil
         liveTranscript = ""
 
-        SFSpeechRecognizer.requestAuthorization { [weak self] auth in
-            Task { @MainActor in
-                guard let self else { return }
-                guard auth == .authorized else {
-                    self.errorText = "Taligenkänning ej tillåten i iOS-inställningar."
-                    return
-                }
-                self.beginEngine(localeIdentifier: localeIdentifier, onFinished: onFinished)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let speechStatus = await AudioSpeechBridge.requestSpeechAuthorization()
+            guard speechStatus == .authorized else {
+                self.errorText = "Taligenkänning ej tillåten i iOS-inställningar."
+                return
             }
+            let micGranted = await AudioSpeechBridge.requestMicrophonePermission()
+            guard micGranted else {
+                self.errorText = "Mikrofonåtkomst ej tillåten i iOS-inställningar."
+                return
+            }
+            self.beginEngine(localeIdentifier: localeIdentifier)
         }
     }
 
-    private func beginEngine(localeIdentifier: String, onFinished: @escaping (String) -> Void) {
+    private func beginEngine(localeIdentifier: String) {
         stopAudioOnly()
 
         let session = AVAudioSession.sharedInstance()
@@ -185,10 +230,12 @@ final class TreeVoiceHelper: ObservableObject {
 
         let inputNode = audioEngine.inputNode
         let format = inputNode.outputFormat(forBus: 0)
-        inputNode.removeTap(onBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
-            request.append(buffer)
+        guard format.sampleRate > 0, format.channelCount > 0 else {
+            errorText = "Mikrofonens ljudformat ej redo."
+            stopAudioOnly()
+            return
         }
+        AudioSpeechBridge.installTap(on: inputNode, format: format, request: request)
 
         audioEngine.prepare()
         do {
@@ -200,38 +247,38 @@ final class TreeVoiceHelper: ObservableObject {
             return
         }
 
-        recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
+        recognitionTask = AudioSpeechBridge.startRecognitionTask(recognizer: recognizer, request: request) { [weak self] text, isFinal, error in
             Task { @MainActor in
                 guard let self else { return }
-                if let result {
-                    self.liveTranscript = result.bestTranscription.formattedString
-                    self.resetSilenceTimer(onFinished: onFinished)
-                    if result.isFinal {
-                        self.stopListening(onFinished: onFinished)
+                if let text {
+                    self.liveTranscript = text
+                    self.resetSilenceTimer()
+                    if isFinal {
+                        self.stopListening()
                     }
                 }
                 if error != nil && self.isListening {
-                    self.stopListening(onFinished: onFinished)
+                    self.stopListening()
                 }
             }
         }
     }
 
-    private func resetSilenceTimer(onFinished: @escaping (String) -> Void) {
+    private func resetSilenceTimer() {
         silenceTimer?.cancel()
         silenceTimer = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(3.0))
             guard let self, self.isListening else { return }
-            self.stopListening(onFinished: onFinished)
+            self.stopListening()
         }
     }
 
-    func stopListening(onFinished: @escaping (String) -> Void) {
+    func stopListening() {
         let final = liveTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
         stopAudioOnly()
         isListening = false
         if !final.isEmpty {
-            onFinished(final)
+            onFinishedCallback?(final)
         }
     }
 
