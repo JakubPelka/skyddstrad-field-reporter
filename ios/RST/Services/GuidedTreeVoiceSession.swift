@@ -31,7 +31,7 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
             case .circumference: return "Stamomkrets (cm)"
             case .treeStatus: return "Trädstatus"
             case .vitality: return "Vitalitet (%)"
-            case .hollowStage: return "Hålstadium"
+            case .hollowStage: return "Hålstadium (ingångshål Ø cm)"
             case .managementNeed: return "Åtgärdsbehov"
             case .comment: return "Kommentar"
             case .readyForNext: return "Klart — nästa träd?"
@@ -45,7 +45,7 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
                 case .circumference: return "Obwód pnia w centymetrach?"
                 case .treeStatus: return "Stan drzewa? Żywe, martwe stojące czy leżące?"
                 case .vitality: return "Witalność w procentach?"
-                case .hollowStage: return "Dziuple? Brak, poniżej 10, 10 do 19, 20 do 29 czy powyżej 30?"
+                case .hollowStage: return "Dziuple — jaka jest średnica otworu wejściowego w centymetrach? Brak, poniżej 10, 10 do 19, 20 do 29 czy od 30 centymetrów?"
                 case .managementNeed: return "Potrzeba zabiegów? Pilne, wkrótce, przyszłe czy brak?"
                 case .comment: return "Czy chcesz dodać komentarz?"
                 case .readyForNext: return "Powiedz następne drzewo lub zakończ."
@@ -56,7 +56,7 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
             case .circumference: return "Stamomkrets i centimeter?"
             case .treeStatus: return "Trädstatus? Levande, dött stående eller dött liggande?"
             case .vitality: return "Vitalitet i procent?"
-            case .hollowStage: return "Hålstadium? Inga hål, under 10, 10 till 19, 20 till 29 eller över 30?"
+            case .hollowStage: return "Hålstadium, alltså ingångshålets diameter i centimeter? Inga hål, under 10 centimeter, 10 till 19, 20 till 29 eller minst 30 centimeter?"
             case .managementNeed: return "Åtgärdsbehov? Akut, snart, framtida eller inget?"
             case .comment: return "Vill du lägga till kommentar?"
             case .readyForNext: return "Säg nästa träd eller avsluta."
@@ -505,7 +505,7 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
                 lastFeedback = "Hålstadium: \(stage)"
                 await advanceFromCurrentStep(skipped: false, spokenEcho: "\(stage).")
             } else {
-                await speak(isPolish ? "Powiedz brak dziupli, poniżej 10, 10 do 19, 20 do 29 lub powyżej 30." : "Säg inga hål, under 10, 10 till 19, 20 till 29 eller över 30.")
+                await speak(isPolish ? "Podaj średnicę otworu dziupli w centymetrach: brak dziupli, poniżej 10, 10 do 19, 20 do 29 lub powyżej 30." : "Säg ingångshålets diameter i centimeter: inga hål, under 10, 10 till 19, 20 till 29 eller minst 30 centimeter.")
                 guard isActive else { return }
                 startListeningForCurrentStep()
             }
