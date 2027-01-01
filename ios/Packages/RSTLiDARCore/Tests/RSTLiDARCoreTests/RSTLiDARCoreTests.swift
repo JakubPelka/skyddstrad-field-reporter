@@ -623,6 +623,59 @@ final class RSTLiDARCoreTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(fit.confidencePercent, 88)
     }
 
+    func testVerticalTrunkWithDenseForegroundFlankingBushesStaysVerticalAndConvex() throws {
+        // Synthetic reproduction of real field hedgerow tree:
+        // Straight vertical trunk (Ø 116 cm, R = 0.58 m, circ 364.4 cm) at (0, 0, -2.95)
+        // flanked on BOTH sides by dense bushes/twigs closer to the camera (z = -1.7..-2.2, y = 0.2..1.3 m),
+        // which previously tricked unconstrained RANSAC into fitting a concave U-circle or tilting the axis 20°!
+        let base = SIMD3<Float>(0, 0, -2.95)
+        var cloud = makeGroundPoints(centerXZ: SIMD2(0, -2.4), radius: 2.4)
+        cloud += makeCylinderPoints(
+            base: base,
+            axis: SIMD3(0, 1, 0),
+            radiusAtHeight: { _ in 0.58 },
+            heightRange: 0.25...2.60,
+            heightStep: 0.03,
+            angleRangeDeg: -55...55, // front 110° sweep from camera
+            angleStepDeg: 3.0,
+            viewpointCount: 3
+        )
+
+        // Add dense flanking bushes/twigs on left & right foreground (both medium and some high confidence!)
+        for side: Float in [-1.0, 1.0] {
+            var y: Float = 0.25
+            while y <= 1.25 {
+                var z: Float = -2.25
+                while z <= -1.70 {
+                    let x = side * (0.65 + (z + 2.25) * 0.25)
+                    cloud.append(MeasuredPoint(position: SIMD3(x, y, z), confidence: .medium, viewpointIndex: 0))
+                    cloud.append(MeasuredPoint(position: SIMD3(x + side * 0.06, y, z), confidence: .high, viewpointIndex: 1))
+                    z += 0.07
+                }
+                y += 0.06
+            }
+        }
+
+        let cams: [SIMD3<Float>] = [
+            SIMD3(0.0, 1.3, 0.0),
+            SIMD3(-0.5, 1.3, -0.1),
+            SIMD3(0.5, 1.3, -0.1)
+        ]
+
+        for mode in MeasurementHeightMode.allCases {
+            let fit = TrunkFittingEngine.fit(
+                points: cloud,
+                targetRayOrigin: cams[0],
+                targetRayDirection: SIMD3(0, 0, -1),
+                cameraPositions: cams,
+                heightMode: mode
+            )
+            XCTAssertTrue(fit.isValid, "Flanking bushes must NOT cause false concave rejection in \(mode), got \(fit.guidance) (\(fit.rejectionReason ?? ""))")
+            XCTAssertLessThan(try XCTUnwrap(fit.stemTiltDegrees), 5.0, "Straight tree with lower bushes must remain nearly vertical!")
+            XCTAssertEqual(try XCTUnwrap(fit.diameterCm), 116.0, accuracy: 12.0)
+        }
+    }
+
     // MARK: - Stage C: Uncompressed LAS 1.2 Round-Trip & Session Cache Lifecycle
 
     func testLAS12WriterRoundTripPreservesExactCountAndMillimeterCoordinates() throws {

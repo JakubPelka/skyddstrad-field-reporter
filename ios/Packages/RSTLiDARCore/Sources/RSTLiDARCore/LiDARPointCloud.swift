@@ -45,7 +45,7 @@ public struct VoxelPointAccumulator: Sendable {
     private var cumulativeWalkMeters: Double = 0.0
     private let minViewpointSeparationMeters: Float = 0.25
 
-    public init(voxelSizeMeters: Float = 0.020, maxPoints: Int = 85_000) {
+    public init(voxelSizeMeters: Float = 0.015, maxPoints: Int = 250_000) {
         self.voxelSizeMeters = max(0.005, voxelSizeMeters)
         self.maxPoints = max(1_000, maxPoints)
     }
@@ -122,17 +122,35 @@ public struct VoxelPointAccumulator: Sendable {
 
     /// Returns a deterministic display-downsampled subset for smooth 60 fps live AR overlay
     /// without altering the underlying measured cloud used for fitting or LAS export.
-    public func displayPoints(maxCount: Int = 10_000) -> [MeasuredPoint] {
+    /// Prioritizes high-confidence bark/surface returns so medium-confidence twigs do not crowd out the trunk.
+    public func displayPoints(maxCount: Int = 12_000) -> [MeasuredPoint] {
         let all = Array(voxels.values)
         guard all.count > maxCount else { return all }
-        let strideStep = max(1, all.count / maxCount)
+        let highPts = all.filter { $0.confidence == .high }
+        let medPts = all.filter { $0.confidence != .high }
+
+        let highBudget = min(highPts.count, Int(Double(maxCount) * 0.80))
+        let medBudget = min(medPts.count, maxCount - highBudget)
+
         var out: [MeasuredPoint] = []
         out.reserveCapacity(maxCount)
-        var i = 0
-        while i < all.count && out.count < maxCount {
-            out.append(all[i])
-            i += strideStep
+
+        func sample(_ src: [MeasuredPoint], limit: Int) {
+            guard limit > 0, !src.isEmpty else { return }
+            if src.count <= limit {
+                out.append(contentsOf: src)
+                return
+            }
+            let step = Double(src.count) / Double(limit)
+            var idx = 0.0
+            while Int(idx) < src.count && out.count < maxCount {
+                out.append(src[Int(idx)])
+                idx += step
+            }
         }
+
+        sample(highPts, limit: highBudget)
+        sample(medPts, limit: medBudget)
         return out
     }
 }

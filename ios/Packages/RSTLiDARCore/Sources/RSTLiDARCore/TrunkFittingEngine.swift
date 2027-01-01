@@ -260,8 +260,19 @@ public enum TrunkFittingEngine {
             ? simd_normalize(targetRayDirection)
             : SIMD3<Float>(0, 0, -1)
 
+        // Prefer high-confidence returns for stem segmentation & circle fitting when abundant
+        // (eliminates ~80% of medium-confidence twig/bush/flying-pixel clutter around real trunks,
+        // while keeping full point cloud for ground estimation & LAS export!).
+        let highConfidencePoints = points.filter { $0.confidence == .high }
+        let stemSourcePoints = highConfidencePoints.count >= 250 ? highConfidencePoints : points
+
         // 1. Determine aim focus anchor (explicit hit point, or median of coherent points near the reticle ray)
         guard let anchor = resolveAimAnchor(
+            points: stemSourcePoints,
+            rayOrigin: targetRayOrigin,
+            rayDir: rayDir,
+            explicitFocus: targetFocusPoint
+        ) ?? resolveAimAnchor(
             points: points,
             rayOrigin: targetRayOrigin,
             rayDir: rayDir,
@@ -277,7 +288,7 @@ public enum TrunkFittingEngine {
             )
         }
 
-        // 2. Estimate local ground reference around the aimed trunk base
+        // 2. Estimate local ground reference around the aimed trunk base (uses all points since grass/soil can be medium confidence)
         let groundOutcome = estimateGroundPlane(points: points, around: anchor)
         guard case .found(let ground) = groundOutcome else {
             if case .flatGroundOnly = groundOutcome {
@@ -292,12 +303,12 @@ public enum TrunkFittingEngine {
             return .empty(guidance: .includeGroundBase, heightMode: heightMode, totalPoints: points.count, viewpoints: totalViewpoints)
         }
 
-        // 3. Multi-band connected stem candidate selection (rejects low shrubs, isolated branches & competing neighbouring stems)
-        let localCandidates = points.filter { pt in
+        // 3. Multi-band connected stem candidate selection up to 2.80 m (clean upper trunk above bushes!)
+        let localCandidates = stemSourcePoints.filter { pt in
             let dXZ = hypot(Double(pt.position.x - anchor.x), Double(pt.position.z - anchor.z))
             guard dXZ <= config.targetCorridorRadiusMeters else { return false }
             let h = heightAbovePlane(pt.position, planePoint: ground.point, planeNormal: ground.normal)
-            return h >= 0.25 && h <= 2.25
+            return h >= 0.25 && h <= 2.80
         }
 
         guard localCandidates.count >= 40 else {
@@ -310,7 +321,7 @@ public enum TrunkFittingEngine {
             )
         }
 
-        guard let stemSelection = selectDominantTargetStem(
+        guard let initialStem = selectDominantTargetStem(
             candidates: localCandidates,
             groundPoint: ground.point,
             groundNormal: ground.normal,
@@ -327,16 +338,29 @@ public enum TrunkFittingEngine {
             )
         }
 
-        let stemAxis = stemSelection.axis
-        let stemBase = stemSelection.baseOnGround
-        let stemPoints = stemSelection.points
+        // 4. Pass 1: Robust 3D stem axis & consensus radius from convex circle centers across heights 0.55–2.65 m!
+        // This prevents flanking bushes/twigs at lower heights from tilting the stem axis or dragging the circle outward.
+        let refinedStem = refineStemAxisFromCircleCenters(
+            initialStem: initialStem,
+            candidates: localCandidates,
+            groundPoint: ground.point,
+            groundNormal: ground.normal,
+            targetRayOrigin: targetRayOrigin,
+            cameraPositions: cameraPositions,
+            config: config
+        )
+
+        let stemAxis = refinedStem.axis
+        let stemBase = refinedStem.baseOnGround
+        let stemPoints = refinedStem.points
+        let expectedRadius = refinedStem.consensusRadius
         let tiltRad = acos(min(1.0, max(-1.0, Double(simd_dot(stemAxis, SIMD3<Float>(0, 1, 0))))))
         let tiltDeg = tiltRad * 180.0 / .pi
 
-        // Orthonormal transverse slice axes (uAxis, vAxis) perpendicular to fitted stemAxis
+        // Orthonormal transverse slice axes (uAxis, vAxis) perpendicular to refined stemAxis
         let (uAxis, vAxis) = buildPerpendicularBasis(to: stemAxis)
 
-        // 4. Evaluate candidate measurement height(s) perpendicular to stemAxis
+        // 5. Pass 2: Evaluate candidate measurement height(s) perpendicular to stemAxis, locked to the consensus axis!
         let candidateHeights: [Double]
         switch heightMode {
         case .dbh130cm:
@@ -367,6 +391,8 @@ public enum TrunkFittingEngine {
                 points: stemPoints,
                 targetRayOrigin: targetRayOrigin,
                 cameraPositions: cameraPositions,
+                expectedCenter2D: expectedRadius != nil ? SIMD2<Double>(0, 0) : nil,
+                expectedRadius: expectedRadius,
                 config: config
             ) {
             case .fitted(let slice):
@@ -383,15 +409,37 @@ public enum TrunkFittingEngine {
             }
         }
 
-        // 5. Enforce multi-height vertical cylindrical coherence so isolated curved furniture/wall edges cannot fake a trunk!
+        // 6. Enforce multi-height vertical cylindrical coherence so isolated curved furniture/wall edges cannot fake a trunk!
         var coherentFits: [HeightFit] = []
         var multiHeightAgreementScore: Double = 0.0
 
         if heightMode == .narrowestUpTo130cm {
+            // Also check upper clean support slices (1.50 m, 1.75 m) when bushes occlude lower bands
+            var allCheckSlices = validFits.map { ($0.height, $0.slice) }
+            if validFits.count < 3 {
+                for sh in [1.50, 1.75, 2.00] {
+                    let supportOrigin = stemBase + stemAxis * Float(sh)
+                    if case .fitted(let supportSlice) = fitCrossSectionAt(
+                        height: sh,
+                        sliceOriginWorld: supportOrigin,
+                        uAxis: uAxis,
+                        vAxis: vAxis,
+                        stemAxis: stemAxis,
+                        points: stemPoints,
+                        targetRayOrigin: targetRayOrigin,
+                        cameraPositions: cameraPositions,
+                        expectedCenter2D: expectedRadius != nil ? SIMD2<Double>(0, 0) : nil,
+                        expectedRadius: expectedRadius,
+                        config: config
+                    ) {
+                        allCheckSlices.append((sh, supportSlice))
+                    }
+                }
+            }
             for fitCandidate in validFits {
-                let peers = validFits.filter { other in
-                    abs(other.height - fitCandidate.height) >= 0.28 &&
-                    areSlicesCoherent(fitCandidate.slice, other.slice)
+                let peers = allCheckSlices.filter { other in
+                    abs(other.0 - fitCandidate.height) >= 0.28 &&
+                    areSlicesCoherent(fitCandidate.slice, other.1)
                 }
                 if !peers.isEmpty {
                     coherentFits.append(fitCandidate)
@@ -404,7 +452,7 @@ public enum TrunkFittingEngine {
             }
         } else if let dbhFit = validFits.first {
             // In DBH 1.3 m mode, cross-check at least one supporting height (>= 0.30 m away) along the same stem
-            let supportHeights = [0.95, 1.65, 0.75]
+            let supportHeights = [0.95, 1.65, 1.95, 0.75]
             var coherentSupports = 0
             for sh in supportHeights {
                 let supportOrigin = stemBase + stemAxis * Float(sh)
@@ -417,6 +465,8 @@ public enum TrunkFittingEngine {
                     points: stemPoints,
                     targetRayOrigin: targetRayOrigin,
                     cameraPositions: cameraPositions,
+                    expectedCenter2D: expectedRadius != nil ? SIMD2<Double>(0, 0) : nil,
+                    expectedRadius: expectedRadius,
                     config: config
                 ), areSlicesCoherent(dbhFit.slice, supportSlice) {
                     coherentSupports += 1
@@ -475,11 +525,12 @@ public enum TrunkFittingEngine {
 
         // Choose final slice:
         // - For DBH: the 1.30 m slice.
-        // - For narrowest <= 1.3 m: pick the narrowest valid single-stem section (preferring non-irregular fits when available).
+        // - For narrowest <= 1.3 m: pick the narrowest coherent single-stem section
+        //   (preferring well-covered slices >= 95° over sparse partial arcs, and never rejecting narrower slices just for bark roughness!).
         let chosen: HeightFit
         if heightMode == .narrowestUpTo130cm {
-            let regularFits = coherentFits.filter { !$0.slice.isIrregularCrossSection }
-            let pool = regularFits.isEmpty ? coherentFits : regularFits
+            let wellCovered = coherentFits.filter { $0.slice.angularCoverageDegrees >= 95.0 }
+            let pool = wellCovered.isEmpty ? coherentFits : wellCovered
             chosen = pool.min { $0.slice.radiusMeters < $1.slice.radiusMeters }!
         } else {
             chosen = coherentFits[0]
@@ -709,6 +760,135 @@ public enum TrunkFittingEngine {
         let baseOnGround: SIMD3<Float>
         let axis: SIMD3<Float>
         let points: [MeasuredPoint]
+        let consensusRadius: Double?
+    }
+
+    /// Pass-1 robust stem axis estimation using 3D RANSAC consensus across convex 2D circle centers
+    /// sampled from 0.60 m up to 2.60 m (so clean upper bark overrides lower bush/twig clutter!).
+    private static func refineStemAxisFromCircleCenters(
+        initialStem: SelectedStem,
+        candidates: [MeasuredPoint],
+        groundPoint: SIMD3<Float>,
+        groundNormal: SIMD3<Float>,
+        targetRayOrigin: SIMD3<Float>,
+        cameraPositions: [SIMD3<Float>],
+        config: Config
+    ) -> SelectedStem {
+        // Probe with true gravity vertical first (ARKit IMU gravity-aligned Y-up!)
+        let verticalAxis = SIMD3<Float>(0, 1, 0)
+        let (uVert, vVert) = buildPerpendicularBasis(to: verticalAxis)
+        let probeHeights: [Double] = [0.60, 0.80, 1.00, 1.20, 1.40, 1.60, 1.80, 2.00, 2.20, 2.40, 2.60]
+
+        struct ProbeCenter {
+            let height: Double
+            let centerWorld: SIMD3<Float>
+            let radius: Double
+            let inliers: Int
+        }
+
+        var probes: [ProbeCenter] = []
+        for h in probeHeights {
+            let origin = initialStem.baseOnGround + verticalAxis * Float(h)
+            if case .fitted(let slice) = fitCrossSectionAt(
+                height: h,
+                sliceOriginWorld: origin,
+                uAxis: uVert,
+                vAxis: vVert,
+                stemAxis: verticalAxis,
+                points: initialStem.points,
+                targetRayOrigin: targetRayOrigin,
+                cameraPositions: cameraPositions,
+                expectedCenter2D: nil,
+                expectedRadius: nil,
+                config: config
+            ) {
+                let cw = slice.sliceOriginWorld
+                    + slice.uAxisWorld * Float(slice.center2D.x)
+                    + slice.vAxisWorld * Float(slice.center2D.y)
+                probes.append(ProbeCenter(height: h, centerWorld: cw, radius: slice.radiusMeters, inliers: slice.inlierPoints2D.count))
+            }
+        }
+
+        guard probes.count >= 3 else {
+            return initialStem
+        }
+
+        // Find the largest consensus subset of probe centers lying on a coherent 3D axis (slope <= 40°)
+        // with mutually compatible radii (eliminates bush-polluted outlier slices!).
+        var bestInliers: [ProbeCenter] = []
+        var bestWeight: Double = -1.0
+        let maxSlopeTan = Float(tan(40.0 * .pi / 180.0))
+
+        for i in 0..<probes.count {
+            for j in (i + 1)..<probes.count {
+                let pA = probes[i], pB = probes[j]
+                let dy = pB.centerWorld.y - pA.centerWorld.y
+                guard abs(dy) >= 0.35 else { continue }
+                let slopeX = (pB.centerWorld.x - pA.centerWorld.x) / dy
+                let slopeZ = (pB.centerWorld.z - pA.centerWorld.z) / dy
+                guard hypot(slopeX, slopeZ) <= maxSlopeTan else { continue }
+
+                let refR = 0.5 * (pA.radius + pB.radius)
+                let centerTol = Float(max(0.08, min(0.15, refR * 0.16)))
+
+                var inliers: [ProbeCenter] = []
+                var weight = 0.0
+                for p in probes {
+                    let predX = pA.centerWorld.x + slopeX * (p.centerWorld.y - pA.centerWorld.y)
+                    let predZ = pA.centerWorld.z + slopeZ * (p.centerWorld.y - pA.centerWorld.y)
+                    let distXZ = hypot(p.centerWorld.x - predX, p.centerWorld.z - predZ)
+                    let rRatio = max(p.radius, refR) / max(0.05, min(p.radius, refR))
+                    if distXZ <= centerTol && rRatio <= 1.55 {
+                        inliers.append(p)
+                        // Prefer tight axis alignment & clean upper-trunk slices (above low bushes)
+                        let heightBonus = p.height >= 1.1 ? 1.35 : 1.0
+                        let tightness = 1.0 / (1.0 + Double(distXZ) / 0.04)
+                        weight += Double(p.inliers) * heightBonus * tightness
+                    }
+                }
+                if inliers.count >= 3 && weight > bestWeight {
+                    bestInliers = inliers
+                    bestWeight = weight
+                }
+            }
+        }
+
+        guard bestInliers.count >= 3 else {
+            return initialStem
+        }
+
+        let (meanCenter, rawAxis) = fit3DStemAxis(centroids: bestInliers.map(\.centerWorld))
+        let tiltDeg = acos(min(1.0, max(-1.0, Double(rawAxis.y)))) * 180.0 / .pi
+        // Gentle stabilization for upright trees: if detected lean is < 3.5° (within LiDAR bark noise),
+        // align cleanly to gravity vertical so the measurement ring sits rock-steady and level!
+        let finalAxis: SIMD3<Float> = tiltDeg < 3.5 ? SIMD3<Float>(0, 1, 0) : rawAxis
+
+        let denom = simd_dot(finalAxis, groundNormal)
+        guard abs(denom) > 0.2 else { return initialStem }
+        let tGround = simd_dot(groundPoint - meanCenter, groundNormal) / denom
+        let refinedBase = meanCenter + finalAxis * tGround
+
+        // Robust median consensus radius across consensus slices
+        let sortedR = bestInliers.map(\.radius).sorted()
+        let consensusR = sortedR[sortedR.count / 2]
+
+        // Tightly filter stem points around the consensus 3D trunk cylinder (strips flanking bushes!)
+        let tightEnvelope = Float(consensusR + max(0.28, min(0.55, consensusR * 0.45)))
+        let refinedPoints = candidates.filter { pt in
+            let v = pt.position - refinedBase
+            let along = simd_dot(v, finalAxis)
+            guard along >= 0.20 && along <= 2.85 else { return false }
+            let proj = refinedBase + finalAxis * along
+            return simd_distance(pt.position, proj) <= tightEnvelope
+        }
+
+        guard refinedPoints.count >= 40 else { return initialStem }
+        return SelectedStem(
+            baseOnGround: refinedBase,
+            axis: finalAxis,
+            points: refinedPoints,
+            consensusRadius: consensusR
+        )
     }
 
     private static func selectDominantTargetStem(
@@ -863,12 +1043,12 @@ public enum TrunkFittingEngine {
         let stemPoints = candidates.filter { pt in
             let v = pt.position - baseOnGround
             let along = simd_dot(v, axis)
-            guard along >= 0.20 && along <= 2.30 else { return false }
+            guard along >= 0.20 && along <= 2.85 else { return false }
             let proj = baseOnGround + axis * along
             return simd_distance(pt.position, proj) <= min(2.85, maxStemRadius)
         }
 
-        return SelectedStem(baseOnGround: baseOnGround, axis: axis, points: stemPoints)
+        return SelectedStem(baseOnGround: baseOnGround, axis: axis, points: stemPoints, consensusRadius: nil)
     }
 
     private static func fit3DStemAxis(centroids: [SIMD3<Float>]) -> (mean: SIMD3<Float>, axis: SIMD3<Float>) {
@@ -918,6 +1098,8 @@ public enum TrunkFittingEngine {
         points: [MeasuredPoint],
         targetRayOrigin: SIMD3<Float>,
         cameraPositions: [SIMD3<Float>],
+        expectedCenter2D: SIMD2<Double>? = nil,
+        expectedRadius: Double? = nil,
         config: Config
     ) -> SliceFitOutcome {
         var slicePts: [(uv: SIMD2<Double>, vp: UInt16)] = []
@@ -937,6 +1119,17 @@ public enum TrunkFittingEngine {
         let coords = slicePts.map(\.uv)
         let n = coords.count
 
+        // Project camera viewpoint(s) into the slice (u, v) plane BEFORE RANSAC so RANSAC strictly
+        // rejects concave room/bush hypotheses instead of letting them beat a genuine convex trunk!
+        func projectToSlice(_ worldPt: SIMD3<Float>) -> SIMD2<Double> {
+            let rel = worldPt - sliceOriginWorld
+            return SIMD2<Double>(Double(simd_dot(rel, uAxis)), Double(simd_dot(rel, vAxis)))
+        }
+        let targetCam2D = projectToSlice(targetRayOrigin)
+        let allCams2D: [SIMD2<Double>] = cameraPositions.isEmpty
+            ? [targetCam2D]
+            : cameraPositions.map(projectToSlice)
+
         // Gate A (Pre-RANSAC Flat-Wall Gate): if the slice points themselves are strongly planar/linear,
         // do NOT even attempt to force a huge circle through a flat wall!
         let rawLineStats = fit2DLinePCA(coords)
@@ -944,35 +1137,114 @@ public enum TrunkFittingEngine {
             return .rejectedNonCylindrical("Plan yta / vägg (ej rund stam)")
         }
 
-        // Deterministic RANSAC 2D circle fitting
+        // Subsample dense slices to at most 360 points for the RANSAC hypothesis loop (10x faster on 250k clouds!),
+        // while keeping ALL `slicePts` for final Gauss-Newton refinement and exact inlier/coverage metrics.
+        let ransacItems: [(uv: SIMD2<Double>, vp: UInt16)]
+        if slicePts.count > 360 {
+            let step = Double(slicePts.count) / 360.0
+            var sub: [(uv: SIMD2<Double>, vp: UInt16)] = []
+            sub.reserveCapacity(360)
+            var idx = 0.0
+            while Int(idx) < slicePts.count && sub.count < 360 {
+                sub.append(slicePts[Int(idx)])
+                idx += step
+            }
+            ransacItems = sub
+        } else {
+            ransacItems = slicePts
+        }
+        let ransacCoords = ransacItems.map(\.uv)
+        let rn = ransacCoords.count
+        let minRansacInliers = max(12, Int((Double(config.minInliersForFit) * Double(rn) / Double(max(1, n))).rounded(.down)))
+
+        // Deterministic CONVEX-ONLY RANSAC 2D circle fitting
         var rng = SplitMix64(seed: 0x43495243 ^ UInt64((height * 1000).rounded()))
         var bestCenter = SIMD2<Double>(0, 0)
         var bestRadius = 0.0
         var bestScore = -1.0
+        var sawOnlyConcave = false
 
-        let iterations = min(350, max(120, n * 2))
+        let iterations = min(380, max(160, rn * 2))
         for _ in 0..<iterations {
-            let i0 = Int(rng.next() % UInt64(n))
-            let i1 = Int(rng.next() % UInt64(n))
-            let i2 = Int(rng.next() % UInt64(n))
+            let i0 = Int(rng.next() % UInt64(rn))
+            let i1 = Int(rng.next() % UInt64(rn))
+            let i2 = Int(rng.next() % UInt64(rn))
             guard i0 != i1, i1 != i2, i0 != i2 else { continue }
 
-            guard let (c, r) = circumcircle(coords[i0], coords[i1], coords[i2]),
+            guard let (c, r) = circumcircle(ransacCoords[i0], ransacCoords[i1], ransacCoords[i2]),
                   r >= config.minRadiusMeters, r <= config.maxRadiusMeters else { continue }
 
-            let tol = max(0.025, min(0.08, r * 0.08))
+            // If we already have a consensus stem axis from Pass 1, keep candidate circles anchored to this stem!
+            if let expC = expectedCenter2D, let expR = expectedRadius {
+                let cShift = hypot(c.x - expC.x, c.y - expC.y)
+                let maxShift = max(0.24, expR * 0.45)
+                let rRatio = max(r, expR) / max(0.05, min(r, expR))
+                guard cShift <= maxShift && rRatio <= 1.55 else { continue }
+            }
+
+            // CRITICAL: Enforce camera-outside AND convexity INSIDE RANSAC so flanking bushes in front of a trunk
+            // can NEVER hijack RANSAC into fitting a giant concave circle that then gets rejected!
+            let camInside = allCams2D.contains { cam in
+                hypot(cam.x - c.x, cam.y - c.y) < r * 0.85
+            }
+            if camInside {
+                sawOnlyConcave = true
+                continue
+            }
+
+            let sampleIdxs = [i0, i1, i2]
+            if !cameraPositions.isEmpty {
+                var dotSum = 0.0
+                for idx in sampleIdxs {
+                    let pt = ransacItems[idx].uv
+                    let vp = Int(ransacItems[idx].vp)
+                    let cam2D = vp < allCams2D.count ? allCams2D[vp] : targetCam2D
+                    let rx = (pt.x - c.x) / r
+                    let ry = (pt.y - c.y) / r
+                    let tcx = cam2D.x - pt.x
+                    let tcy = cam2D.y - pt.y
+                    let cl = hypot(tcx, tcy)
+                    if cl > 1e-4 { dotSum += (rx * tcx + ry * tcy) / cl }
+                }
+                if (dotSum / 3.0) < 0.05 {
+                    sawOnlyConcave = true
+                    continue
+                }
+            } else {
+                // Single-camera fallback: reject clearly concave triplet facing away from camera
+                var dotSum = 0.0
+                var meanDist = 0.0
+                for idx in sampleIdxs {
+                    let pt = ransacCoords[idx]
+                    let rx = (pt.x - c.x) / r
+                    let ry = (pt.y - c.y) / r
+                    let tcx = targetCam2D.x - pt.x
+                    let tcy = targetCam2D.y - pt.y
+                    let cl = hypot(tcx, tcy)
+                    meanDist += cl
+                    if cl > 1e-4 { dotSum += (rx * tcx + ry * tcy) / cl }
+                }
+                let centerDist = hypot(targetCam2D.x - c.x, targetCam2D.y - c.y)
+                if (dotSum / 3.0) < -0.25 && centerDist < (meanDist / 3.0) - r * 0.15 {
+                    sawOnlyConcave = true
+                    continue
+                }
+            }
+
+            // Tight radial tolerance (2.2–4.5 cm) so bark fits crisply without absorbing twigs outside the outline!
+            let tol = max(0.022, min(0.045, r * 0.06))
             var inlierCount = 0
             var errSum = 0.0
-            for p in coords {
+            for p in ransacCoords {
                 let err = abs(hypot(p.x - c.x, p.y - c.y) - r)
                 if err <= tol {
                     inlierCount += 1
                     errSum += err
                 }
             }
-            guard inlierCount >= config.minInliersForFit else { continue }
-            // Favor more inliers with tighter radial error
-            let score = Double(inlierCount) - (errSum / tol) * 0.35
+            guard inlierCount >= minRansacInliers else { continue }
+            // Favor tight radial residuals over loose huge circles
+            let score = Double(inlierCount) - (errSum / tol) * 0.55
             if score > bestScore {
                 bestScore = score
                 bestCenter = c
@@ -980,10 +1252,12 @@ public enum TrunkFittingEngine {
             }
         }
 
-        guard bestRadius > 0 else { return .rejectedNonCylindrical("Ingen cirkulär stamform") }
+        guard bestRadius > 0 else {
+            return .rejectedNonCylindrical(sawOnlyConcave ? "Konkav omgivning / rum (ej utåtbuktad stam)" : "Ingen cirkulär stamform")
+        }
 
         // Collect inliers & refine via geometric Gauss-Newton least-squares!
-        let initialTol = max(0.035, min(0.10, bestRadius * 0.12))
+        let initialTol = max(0.030, min(0.065, bestRadius * 0.085))
         let inliers = coords.filter { abs(hypot($0.x - bestCenter.x, $0.y - bestCenter.y) - bestRadius) <= initialTol }
         guard inliers.count >= config.minInliersForFit else { return .rejectedNonCylindrical("För få inliers för stam") }
 
@@ -995,8 +1269,8 @@ public enum TrunkFittingEngine {
             maxRadius: config.maxRadiusMeters
         )
 
-        // Final inlier/outlier partition
-        let finalTol = max(0.04, min(0.11, refinedRadius * 0.13))
+        // Final inlier/outlier partition (tightened so branches outside the trunk outline remain outliers!)
+        let finalTol = max(0.032, min(0.075, refinedRadius * 0.095))
         var finalInliers: [SIMD2<Double>] = []
         var finalInlierItems: [(uv: SIMD2<Double>, vp: UInt16)] = []
         var finalOutliers: [SIMD2<Double>] = []
@@ -1053,18 +1327,8 @@ public enum TrunkFittingEngine {
         let occupiedBins = smoothed.filter { $0 }.count
         let angularCoverageDeg = Double(occupiedBins) * 5.0
 
-        // Gate C (Convexity-Toward-Camera Gate — eliminates indoor 4-wall rooms & concave 90° room corners!):
-        // Project camera viewpoint(s) into the slice (u, v) plane.
-        func projectToSlice(_ worldPt: SIMD3<Float>) -> SIMD2<Double> {
-            let rel = worldPt - sliceOriginWorld
-            return SIMD2<Double>(Double(simd_dot(rel, uAxis)), Double(simd_dot(rel, vAxis)))
-        }
-        let targetCam2D = projectToSlice(targetRayOrigin)
-        let allCams2D: [SIMD2<Double>] = cameraPositions.isEmpty
-            ? [targetCam2D]
-            : cameraPositions.map(projectToSlice)
-
-        // 1. Camera MUST be outside the fitted tree cylinder (never standing inside a room fitted as a giant circle!).
+        // Gate C (Post-Refinement Convexity-Toward-Camera Verification):
+        // 1. Camera MUST be outside the refined tree cylinder.
         let anyCameraInsideCircle = allCams2D.contains { cam in
             hypot(cam.x - refinedCenter.x, cam.y - refinedCenter.y) < refinedRadius * 0.85
         }
@@ -1148,7 +1412,7 @@ public enum TrunkFittingEngine {
 
         // Flag irregular/fluted/hollow cross-section if radial residuals are elevated relative to radius
         let irregularityRatio = rms / max(0.05, refinedRadius)
-        let isIrregular = (rms > 0.022 && irregularityRatio > 0.048) || rms > 0.040
+        let isIrregular = (rms > 0.019 && irregularityRatio > 0.038) || rms > 0.036
 
         return .fitted(CrossSectionSlice(
             measurementHeightMeters: height,

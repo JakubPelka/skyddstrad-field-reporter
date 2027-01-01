@@ -69,7 +69,7 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
 
     // Background processing state (decoupled from 60fps AR render thread!)
     private let processingQueue = DispatchQueue(label: "se.perun.rst.lidar.processing", qos: .userInitiated)
-    private var accumulator = VoxelPointAccumulator(voxelSizeMeters: 0.020, maxPoints: 85_000)
+    private var accumulator = VoxelPointAccumulator(voxelSizeMeters: 0.015, maxPoints: 250_000)
     private var lastSampleTime: TimeInterval = 0
     private var lastFitTime: TimeInterval = 0
     private var lastPoseTimestamp: TimeInterval = 0
@@ -81,6 +81,13 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
     private var latestRayOrigin = SIMD3<Float>(0, 1.3, 0)
     private var latestRayDirection = SIMD3<Float>(0, 0, -1)
     private var elapsedTimer: Timer?
+
+    // Visual stabilization state for live AR cylinder & ring (prevents sudden jumps & 1-frame dropouts)
+    private var consecutiveInvalidAfterLock: Int = 0
+    private var smoothedBase: SIMD3<Float>?
+    private var smoothedAxis: SIMD3<Float>?
+    private var smoothedRadius: Double?
+    private var smoothedMeasHeight: Double?
 
     override init() {
         self.currentFit = .empty(guidance: .aimAtTrunkAndGround, heightMode: .narrowestUpTo130cm, totalPoints: 0, viewpoints: 0)
@@ -167,6 +174,11 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
         viewpointCount = 0
         walkedDistanceMeters = 0
         motionWarning = nil
+        consecutiveInvalidAfterLock = 0
+        smoothedBase = nil
+        smoothedAxis = nil
+        smoothedRadius = nil
+        smoothedMeasHeight = nil
         pointCloudNode.geometry = nil
         cylinderNode.isHidden = true
         ringNode.isHidden = true
@@ -354,7 +366,7 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
                 self.accumulator.append(extracted)
             }
 
-            let displayPts = self.accumulator.displayPoints(maxCount: 7500)
+            let displayPts = self.accumulator.displayPoints(maxCount: 12_000)
             let totalCount = self.accumulator.pointCount
             let vpCount = self.accumulator.independentViewpointCount
             let walkedMeters = self.accumulator.walkedDistanceMeters
@@ -416,6 +428,28 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
     private func applyFitUpdate(_ fit: TrunkFitResult) {
         heightModeSnapshot = heightMode
         minFilterDiameterCmSnapshot = minFilterDiameterCm
+
+        // Anti-flicker hysteresis: if we already have a solid valid lock, tolerate up to 2 brief
+        // transient refit misses while stepping over roots/twigs before clearing the HUD/ring.
+        if !fit.isValid && currentFit.isValid {
+            if case .belowMinimumDiameterFilter = fit.guidance {
+                // User changed filter — show immediately!
+                consecutiveInvalidAfterLock = 0
+            } else if consecutiveInvalidAfterLock < 2 {
+                consecutiveInvalidAfterLock += 1
+                return
+            }
+        }
+
+        if fit.isValid {
+            consecutiveInvalidAfterLock = 0
+        } else {
+            smoothedBase = nil
+            smoothedAxis = nil
+            smoothedRadius = nil
+            smoothedMeasHeight = nil
+        }
+
         currentFit = fit
         if fit.isValid && timeToFirstEstimateSeconds == nil {
             timeToFirstEstimateSeconds = Date().timeIntervalSince(scanStartedAt)
@@ -577,7 +611,33 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
             return
         }
 
-        let radius = CGFloat(slice.radiusMeters)
+        let targetRadius = slice.radiusMeters
+        let targetAxis = simd_normalize(axis)
+        let alpha: Float = 0.35
+
+        let renderBase: SIMD3<Float>
+        let renderAxis: SIMD3<Float>
+        let renderRadius: Double
+        let renderMeasHeight: Double
+
+        if let pb = smoothedBase, let pa = smoothedAxis, let pr = smoothedRadius, let ph = smoothedMeasHeight,
+           simd_distance(pb, base) < 0.85 {
+            renderBase = simd_mix(pb, base, SIMD3<Float>(repeating: alpha))
+            renderAxis = simd_normalize(simd_mix(pa, targetAxis, SIMD3<Float>(repeating: alpha)))
+            renderRadius = pr + (targetRadius - pr) * Double(alpha)
+            renderMeasHeight = ph + (measHeight - ph) * Double(alpha)
+        } else {
+            renderBase = base
+            renderAxis = targetAxis
+            renderRadius = targetRadius
+            renderMeasHeight = measHeight
+        }
+        smoothedBase = renderBase
+        smoothedAxis = renderAxis
+        smoothedRadius = renderRadius
+        smoothedMeasHeight = renderMeasHeight
+
+        let radius = CGFloat(renderRadius)
         let height = CGFloat(cylHeight)
 
         // 1. Semitransparent virtual fitted cylinder (distinct cyan tint so user never mistakes it for scanned points!)
@@ -590,8 +650,8 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
         cylMat.writesToDepthBuffer = false
         cyl.materials = [cylMat]
 
-        let cylCenter = base + axis * Float(cylHeight * 0.5)
-        let alignQuat = simd_quatf(from: SIMD3<Float>(0, 1, 0), to: simd_normalize(axis))
+        let cylCenter = renderBase + renderAxis * Float(cylHeight * 0.5)
+        let alignQuat = simd_quatf(from: SIMD3<Float>(0, 1, 0), to: renderAxis)
         cylinderNode.geometry = cyl
         cylinderNode.simdPosition = cylCenter
         cylinderNode.simdOrientation = alignQuat
@@ -608,7 +668,7 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
             : UIColor(red: 1.0, green: 0.82, blue: 0.12, alpha: 0.95)
         ring.materials = [ringMat]
 
-        let ringPos = base + axis * Float(measHeight)
+        let ringPos = renderBase + renderAxis * Float(renderMeasHeight)
         ringNode.geometry = ring
         ringNode.simdPosition = ringPos
         ringNode.simdOrientation = alignQuat
