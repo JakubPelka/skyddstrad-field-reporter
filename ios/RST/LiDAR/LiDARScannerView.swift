@@ -284,7 +284,7 @@ struct LiDARScannerView: View {
                case .belowMinimumDiameterFilter = fit.guidance {
                 // Already shown above with filter action button
             } else if fit.guidance == .keepSweepingForCoverage && fit.angularCoverageDegrees > 0 {
-                Text("Skannad båge: \(Int(fit.angularCoverageDegrees.rounded()))° (minst 85° krävs) – ta 1–2 steg åt sidan runt stammen.")
+                Text("Skannad båge: \(Int(fit.angularCoverageDegrees.rounded()))° – fånga hela stammens bredd framifrån eller svep lätt åt sidan.")
                     .font(.caption)
                     .foregroundStyle(.primary)
             } else if fit.guidance != .noSuitableTrunkCandidate {

@@ -63,9 +63,9 @@ public enum ScanGuidance: Equatable, Sendable {
         case .ambiguousTarget:
             return "Flera stammar eller sly i vägen – sikta tydligare på målstammen."
         case .keepSweepingForCoverage:
-            return "Behöver mer av omkretsen (minst ~85°) – ta 1–2 steg åt sidan runt stammen."
+            return "Behöver lite tydligare stamkontur – sikta rakt på stammen (eller svep lätt åt sidan)."
         case .moveAroundAnotherSide:
-            return "Preliminärt mått klart – visa en sida till för högre säkerhet."
+            return "Preliminärt mått klart – kontrollera att ringen följer stammen, tryck Slutför eller visa en sida till."
         case .readyProvisional:
             return "Preliminär uppskattning klar. Skanna gärna lite längre eller tryck Slutför."
         case .readyGood:
@@ -111,6 +111,7 @@ public struct CrossSectionSlice: Equatable, Sendable {
     public let observedArcPerimeterMeters: Double
     public let isIrregularCrossSection: Bool
     public let independentViewpointsInSlice: Int
+    public let hasBothSilhouettePoles: Bool
 }
 
 /// Complete on-device trunk measurement result linking 3D cylinder geometry, 2D slice,
@@ -226,7 +227,7 @@ public enum TrunkFittingEngine {
         public var minFilterDiameterCm: Double? = Config.defaultLowerFilterDiameterCm
         public var sliceHalfThicknessMeters: Double = 0.05 // 10 cm slice thickness
         public var targetCorridorRadiusMeters: Double = 2.9
-        public var minArcDegreesForProvisional: Double = 85.0
+        public var minArcDegreesForProvisional: Double = 55.0
         public var minInliersForFit: Int = 20
 
         public init(
@@ -1127,7 +1128,11 @@ public enum TrunkFittingEngine {
         // Deterministic spatial ordering independent of Dictionary/Set hash seeds across runs
         slicePts.sort { ($0.uv.x, $0.uv.y) < ($1.uv.x, $1.uv.y) }
 
-        let coords = slicePts.map(\.uv)
+        let rawCoords = slicePts.map(\.uv)
+        // 2D Grid-Accelerated Radius Outlier Removal (ROR): strips sparse twigs, leaves, and flying edge pixels
+        // while keeping the dense solid bark surface intact!
+        let denoisedSlicePts = filterDenseSlicePoints(slicePts, minRequired: config.minInliersForFit)
+        let coords = denoisedSlicePts.map(\.uv)
         let n = coords.count
 
         // Project camera viewpoint(s) into the slice (u, v) plane BEFORE RANSAC so RANSAC strictly
@@ -1141,6 +1146,30 @@ public enum TrunkFittingEngine {
             ? [targetCam2D]
             : cameraPositions.map(projectToSlice)
 
+        // Optional Silhouette Both-Poles ("oba bieguny") radius bound:
+        // When viewing from a compact vantage (single side / 1–2 steps, camera spread < 0.9 m) where BOTH left and right
+        // edges of the trunk fit inside FOV with the front nose near the middle, `R = d_front * sin(α) / (1 - sin(α))`
+        // prevents narrow partial arcs from ballooning outside the visible bark outline!
+        let camSpread: Double = {
+            guard allCams2D.count >= 2 else { return 0 }
+            var maxD = 0.0
+            for i in 0..<allCams2D.count {
+                for j in (i + 1)..<allCams2D.count {
+                    maxD = max(maxD, hypot(allCams2D[i].x - allCams2D[j].x, allCams2D[i].y - allCams2D[j].y))
+                }
+            }
+            return maxD
+        }()
+        let silhouetteEstimate: SilhouetteEstimate? = camSpread < 0.95
+            ? estimateSilhouetteBothPolesRadius(coords: coords, camera2D: targetCam2D, config: config)
+            : nil
+        let effectiveMinR = silhouetteEstimate.map {
+            max(config.minRadiusMeters, $0.tangentRadiusMeters * ($0.reachedTangentPoles ? 0.72 : 0.80))
+        } ?? config.minRadiusMeters
+        let effectiveMaxR = silhouetteEstimate.flatMap {
+            $0.reachedTangentPoles ? min(config.maxRadiusMeters, $0.tangentRadiusMeters * 1.24) : nil
+        } ?? config.maxRadiusMeters
+
         // Gate A (Pre-RANSAC Flat-Wall Gate): if the slice points themselves are strongly planar/linear,
         // do NOT even attempt to force a huge circle through a flat wall!
         let rawLineStats = fit2DLinePCA(coords)
@@ -1149,20 +1178,20 @@ public enum TrunkFittingEngine {
         }
 
         // Subsample dense slices to at most 360 points for the RANSAC hypothesis loop (10x faster on 250k clouds!),
-        // while keeping ALL `slicePts` for final Gauss-Newton refinement and exact inlier/coverage metrics.
+        // while keeping ALL `denoisedSlicePts` for final Gauss-Newton refinement and exact inlier/coverage metrics.
         let ransacItems: [(uv: SIMD2<Double>, vp: UInt16)]
-        if slicePts.count > 360 {
-            let step = Double(slicePts.count) / 360.0
+        if denoisedSlicePts.count > 360 {
+            let step = Double(denoisedSlicePts.count) / 360.0
             var sub: [(uv: SIMD2<Double>, vp: UInt16)] = []
             sub.reserveCapacity(360)
             var idx = 0.0
-            while Int(idx) < slicePts.count && sub.count < 360 {
-                sub.append(slicePts[Int(idx)])
+            while Int(idx) < denoisedSlicePts.count && sub.count < 360 {
+                sub.append(denoisedSlicePts[Int(idx)])
                 idx += step
             }
             ransacItems = sub
         } else {
-            ransacItems = slicePts
+            ransacItems = denoisedSlicePts
         }
         let ransacCoords = ransacItems.map(\.uv)
         let rn = ransacCoords.count
@@ -1184,6 +1213,11 @@ public enum TrunkFittingEngine {
 
             guard let (c, r) = circumcircle(ransacCoords[i0], ransacCoords[i1], ransacCoords[i2]),
                   r >= config.minRadiusMeters, r <= config.maxRadiusMeters else { continue }
+
+            // Enforce silhouette tangent-ray bounds:
+            // - When both grazing poles are captured: tight upper+lower clamp prevents single-side ballooning.
+            // - When only a front cap is captured: tangent radius is a strict geometric lower bound only.
+            guard r >= effectiveMinR && r <= effectiveMaxR else { continue }
 
             // If we already have a consensus stem axis from Pass 1, keep candidate circles anchored to this stem!
             if let expC = expectedCenter2D, let expR = expectedRadius {
@@ -1276,8 +1310,8 @@ public enum TrunkFittingEngine {
             points: inliers,
             initialCenter: bestCenter,
             initialRadius: bestRadius,
-            minRadius: config.minRadiusMeters,
-            maxRadius: config.maxRadiusMeters
+            minRadius: effectiveMinR,
+            maxRadius: effectiveMaxR
         )
 
         // Final inlier/outlier partition (tightened so branches outside the trunk outline remain outliers!)
@@ -1300,6 +1334,7 @@ public enum TrunkFittingEngine {
             }
         }
         guard finalInliers.count >= config.minInliersForFit else { return .rejectedNonCylindrical("För få inliers för stam") }
+        _ = rawCoords
 
         let rms = sqrt(sqErrSum / Double(finalInliers.count))
 
@@ -1443,8 +1478,185 @@ public enum TrunkFittingEngine {
             lineFitRMSMeters: inlierLineStats.rms,
             observedArcPerimeterMeters: observedArcPerimeter,
             isIrregularCrossSection: isIrregular,
-            independentViewpointsInSlice: sliceViewpoints.count
+            independentViewpointsInSlice: sliceViewpoints.count,
+            hasBothSilhouettePoles: silhouetteEstimate?.reachedTangentPoles ?? false
         ))
+    }
+
+    // MARK: - 2D Radius Outlier Removal (ROR) & Silhouette Both-Poles Tangent-Ray Bound
+
+    /// O(N) 2D grid-accelerated Radius Outlier Removal (4 cm cells, 3x3 neighborhood = ±6 cm).
+    /// Eliminates sparse floating twigs, leafless branches, and LiDAR edge-bleed pixels while
+    /// keeping the dense solid bark surface untouched.
+    private static func filterDenseSlicePoints(
+        _ slicePts: [(uv: SIMD2<Double>, vp: UInt16)],
+        minRequired: Int
+    ) -> [(uv: SIMD2<Double>, vp: UInt16)] {
+        guard slicePts.count >= max(45, minRequired * 2) else { return slicePts }
+        struct Cell2D: Hashable { let x: Int32; let y: Int32 }
+        let invCell = 1.0 / 0.04
+        var counts: [Cell2D: Int] = [:]
+        counts.reserveCapacity(slicePts.count / 2)
+        var keys: [Cell2D] = []
+        keys.reserveCapacity(slicePts.count)
+
+        for item in slicePts {
+            let k = Cell2D(x: Int32(floor(item.uv.x * invCell)), y: Int32(floor(item.uv.y * invCell)))
+            keys.append(k)
+            counts[k, default: 0] += 1
+        }
+
+        var densities: [Int] = []
+        densities.reserveCapacity(slicePts.count)
+        for k in keys {
+            var sum = 0
+            for dx: Int32 in -1...1 {
+                for dy: Int32 in -1...1 {
+                    if let c = counts[Cell2D(x: k.x + dx, y: k.y + dy)] {
+                        sum += c
+                    }
+                }
+            }
+            densities.append(sum)
+        }
+
+        let sortedDens = densities.sorted()
+        let median = sortedDens[sortedDens.count / 2]
+        // Only strip clearly sparse noise (< 30% of median bark density); never starve thin synthetic clouds
+        guard median >= 10 else { return slicePts }
+        let threshold = max(4, Int(Double(median) * 0.30))
+
+        var filtered: [(uv: SIMD2<Double>, vp: UInt16)] = []
+        filtered.reserveCapacity(slicePts.count)
+        for i in 0..<slicePts.count where densities[i] >= threshold {
+            filtered.append(slicePts[i])
+        }
+        return filtered.count >= minRequired ? filtered : slicePts
+    }
+
+    private struct SilhouetteEstimate {
+        let tangentRadiusMeters: Double
+        let reachedTangentPoles: Bool
+    }
+
+    /// Computes an exact tangent-ray silhouette radius estimate `R = d_front * sin(α) / (1 - sin(α))`
+    /// when a symmetric foreground trunk arc is visible from a compact viewpoint:
+    /// - Total angular width `2α` fits comfortably inside camera FOV (`4° ... 48°`),
+    /// - The closest front bark ("nose") sits near the middle of `[θ_min, θ_max]` (`25% ... 75%`),
+    /// - Checks left & right edge depth recession `s / halfWidth >= 0.48` to distinguish true grazing
+    ///   tangent poles (tight upper+lower radius clamp) from narrower front caps (lower bound only).
+    private static func estimateSilhouetteBothPolesRadius(
+        coords: [SIMD2<Double>],
+        camera2D: SIMD2<Double>,
+        config: Config
+    ) -> SilhouetteEstimate? {
+        guard coords.count >= 25 else { return nil }
+
+        // Circular mean direction from camera to slice points (handles ±π wraparound cleanly)
+        var sinSum = 0.0, cosSum = 0.0
+        var rawPolar: [(ang: Double, dist: Double)] = []
+        rawPolar.reserveCapacity(coords.count)
+        for p in coords {
+            let dx = p.x - camera2D.x
+            let dy = p.y - camera2D.y
+            let d = hypot(dx, dy)
+            guard d >= 0.40 else { continue }
+            let a = atan2(dy, dx)
+            sinSum += sin(a)
+            cosSum += cos(a)
+            rawPolar.append((a, d))
+        }
+        guard rawPolar.count >= 25 else { return nil }
+        let meanAngle = atan2(sinSum, cosSum)
+
+        // Unwrap relative angles around meanAngle
+        let relPolar: [(relAng: Double, dist: Double)] = rawPolar.map { item in
+            var diff = item.ang - meanAngle
+            while diff > .pi { diff -= 2.0 * .pi }
+            while diff < -.pi { diff += 2.0 * .pi }
+            return (diff, item.dist)
+        }
+
+        // Reject if points wrap around the camera (> 120° span -> camera surrounded or full multi-side cloud)
+        let sortedDists = relPolar.map(\.dist).sorted()
+        let dFront = sortedDists[max(0, Int(Double(sortedDists.count) * 0.05))]
+
+        // Isolate foreground trunk depth band (excludes distant background trees/walls behind the trunk)
+        let trunkDepthBand = relPolar.filter { $0.dist <= dFront + 1.35 }
+        guard trunkDepthBand.count >= 25 else { return nil }
+
+        // Keep only the largest contiguous angular cluster (bin = 2°) so an adjacent bush separated by air doesn't widen α!
+        let binDeg = 2.0
+        let binRad = binDeg * .pi / 180.0
+        var angBins: [Int: [(relAng: Double, dist: Double)]] = [:]
+        for p in trunkDepthBand {
+            let b = Int(floor(p.relAng / binRad))
+            angBins[b, default: []].append(p)
+        }
+        let occupiedBins = angBins.keys.sorted()
+        guard !occupiedBins.isEmpty else { return nil }
+
+        var clusters: [[Int]] = []
+        var cur: [Int] = [occupiedBins[0]]
+        for b in occupiedBins.dropFirst() {
+            if b - cur.last! <= 2 { // allow tiny 2° bark fissure gap
+                cur.append(b)
+            } else {
+                clusters.append(cur)
+                cur = [b]
+            }
+        }
+        clusters.append(cur)
+
+        guard let mainCluster = clusters.max(by: { c1, c2 in
+            let n1 = c1.reduce(0) { $0 + (angBins[$1]?.count ?? 0) }
+            let n2 = c2.reduce(0) { $0 + (angBins[$1]?.count ?? 0) }
+            return n1 < n2
+        }) else { return nil }
+
+        let mainPts = mainCluster.flatMap { angBins[$0] ?? [] }
+        guard mainPts.count >= 25 else { return nil }
+
+        let sortedAngles = mainPts.map(\.relAng).sorted()
+        let thetaMin = sortedAngles[max(0, Int(Double(sortedAngles.count) * 0.02))]
+        let thetaMax = sortedAngles[min(sortedAngles.count - 1, Int(Double(sortedAngles.count) * 0.98))]
+        let spanRad = thetaMax - thetaMin
+        let spanDeg = spanRad * 180.0 / .pi
+
+        // Must fit cleanly inside camera FOV (both poles visible!)
+        guard spanDeg >= 4.0 && spanDeg <= 48.0 else { return nil }
+
+        // Front nose (closest 12% of main cluster) must sit near the middle of [thetaMin, thetaMax]
+        let byDist = mainPts.sorted { $0.dist < $1.dist }
+        let noseCount = max(5, byDist.count / 8)
+        let noseAngles = byDist.prefix(noseCount).map(\.relAng).sorted()
+        let thetaNose = noseAngles[noseAngles.count / 2]
+        let noseFrac = (thetaNose - thetaMin) / max(1e-5, spanRad)
+        guard noseFrac >= 0.25 && noseFrac <= 0.75 else { return nil }
+
+        let mainFrontDist = byDist[max(0, Int(Double(byDist.count) * 0.05))].dist
+        let alpha = spanRad * 0.5
+        let sinA = sin(alpha)
+        guard sinA > 0.02 && sinA < 0.75 else { return nil }
+
+        let rSil = (mainFrontDist * sinA) / (1.0 - sinA)
+        guard rSil >= config.minRadiusMeters && rSil <= config.maxRadiusMeters else { return nil }
+
+        // Check whether BOTH left & right outer edges genuinely curved back toward the grazing tangent poles
+        // (depth recession s_edge = d_edge - d_front vs apparent half-width w = d_edge * sin(α)).
+        // For a true ≥ 100° arc approaching the poles, s/w >= 0.48; for a narrow 60° front cap, s/w ~ 0.30.
+        let byAngle = mainPts.sorted { $0.relAng < $1.relAng }
+        let edgeCount = max(3, byAngle.count / 10)
+        let leftDists = byAngle.prefix(edgeCount).map(\.dist).sorted()
+        let rightDists = byAngle.suffix(edgeCount).map(\.dist).sorted()
+        let dLeft = leftDists[leftDists.count / 2]
+        let dRight = rightDists[rightDists.count / 2]
+        let halfWidth = max(0.05, ((dLeft + dRight) * 0.5) * sinA)
+        let leftRatio = (dLeft - mainFrontDist) / halfWidth
+        let rightRatio = (dRight - mainFrontDist) / halfWidth
+        let reachedPoles = min(leftRatio, rightRatio) >= 0.48
+
+        return SilhouetteEstimate(tangentRadiusMeters: rSil, reachedTangentPoles: reachedPoles)
     }
 
     // MARK: - Geometric Anti-False-Positive Helpers & Confidence Scoring
@@ -1613,17 +1825,18 @@ public enum TrunkFittingEngine {
         default: vpPts = 15
         }
 
-        // 5. Multi-height vertical coherence score (0..10)
+        // 5. Multi-height vertical coherence score (0..10) + straight-on both-poles silhouette bonus (0..8)
         let mhPts = min(1.0, max(0.0, multiHeightScore)) * 10.0
+        let poleBonus = slice.hasBothSilhouettePoles ? 8.0 : 0.0
 
-        var total = Int((covPts + rmsPts + gainPts + vpPts + mhPts).rounded())
+        var total = Int((covPts + rmsPts + gainPts + vpPts + mhPts + poleBonus).rounded())
         if slice.isIrregularCrossSection {
             total = min(total, 78)
         }
         // Keep confidence score aligned with discrete FitQuality tier
         switch quality {
         case .insufficient: return 0
-        case .provisional: return min(64, max(30, total))
+        case .provisional: return min(68, max(35, total))
         case .good: return min(84, max(62, total))
         case .high: return min(99, max(82, total))
         }
@@ -1633,15 +1846,15 @@ public enum TrunkFittingEngine {
         let cov = slice.angularCoverageDegrees
         let rms = slice.residualRMSMeters
         let maxRmsForProvisional = max(0.055, slice.radiusMeters * 0.14)
+        // Straight-on single-viewpoint scans with BOTH trunk edges ("oba bieguny") visible
+        // work cleanly without walking around the tree (down to 45°); otherwise require minArcDegreesForProvisional (55°).
+        let effectiveMinArc = slice.hasBothSilhouettePoles
+            ? min(config.minArcDegreesForProvisional, 45.0)
+            : config.minArcDegreesForProvisional
 
         guard slice.inlierPoints2D.count >= config.minInliersForFit,
-              cov >= config.minArcDegreesForProvisional,
+              cov >= effectiveMinArc,
               rms <= maxRmsForProvisional else {
-            return .insufficient
-        }
-
-        // Reject tiny narrow arcs without sufficient independent viewpoints
-        if cov < 85.0 && slice.independentViewpointsInSlice < 1 {
             return .insufficient
         }
 

@@ -676,6 +676,72 @@ final class RSTLiDARCoreTests: XCTestCase {
         }
     }
 
+    func testSilhouetteBothPolesAndRORDensityFilterPreventSingleSideInflation() throws {
+        // Single-side view (camera standing 2.4 m from center of a Ø 90 cm / R = 0.45 m trunk):
+        // Both left & right bark poles visible (~105° front arc) PLUS sparse floating twigs sticking out 25 cm to the sides!
+        // ROR strips the sparse twigs and the silhouette tangent bound prevents diameter inflation outside the bark outline!
+        let base = SIMD3<Float>(0, 0, -2.4)
+        var cloud = makeGroundPoints(centerXZ: SIMD2(0, -2.4), radius: 2.0)
+        cloud += makeCylinderPoints(
+            base: base,
+            radiusAtHeight: { _ in 0.45 },
+            heightRange: 0.25...2.20,
+            heightStep: 0.02,
+            angleRangeDeg: -52...52, // front 104° arc showing both silhouette poles
+            angleStepDeg: 2.0,
+            radialNoise: { h, rad in 0.012 * sin(h * 11.0 + rad * 5.0) },
+            viewpointCount: 2
+        )
+
+        // Add sparse floating twigs / flying pixels outside the bark outline (±0.65 m laterally)
+        for i in 0..<45 {
+            let side: Float = (i % 2 == 0) ? 1.0 : -1.0
+            let y: Float = 0.4 + Float(i % 15) * 0.11
+            let x: Float = side * (0.58 + Float(i % 4) * 0.07)
+            let z: Float = -2.2 + Float((i / 4) % 4) * 0.09
+            cloud.append(MeasuredPoint(position: SIMD3(x, y, z), confidence: .high, viewpointIndex: 0))
+        }
+
+        let fit = TrunkFittingEngine.fit(
+            points: cloud,
+            targetRayOrigin: SIMD3(0, 1.3, 0),
+            targetRayDirection: SIMD3(0, 0, -1),
+            cameraPositions: [SIMD3(0, 1.3, 0), SIMD3(0.25, 1.3, 0)],
+            heightMode: .dbh130cm
+        )
+
+        XCTAssertTrue(fit.isValid)
+        XCTAssertEqual(try XCTUnwrap(fit.diameterCm), 90.0, accuracy: 8.0)
+        XCTAssertLessThan(try XCTUnwrap(fit.stemTiltDegrees), 4.0)
+    }
+
+    func testStraightOnSingleViewpoint60DegWorksWithoutWalkingAround() throws {
+        // Pure stationary straight-on view (1 viewpoint, only 64° front arc visible, e.g. fence/ditch prevents walking around)
+        // of a Ø 96 cm (R = 0.48 m) trunk at 2.5 m distance -> BOTH silhouette poles visible -> MUST succeed accurately!
+        let base = SIMD3<Float>(0, 0, -2.5)
+        var cloud = makeGroundPoints(centerXZ: SIMD2(0, -2.5), radius: 2.0)
+        cloud += makeCylinderPoints(
+            base: base,
+            radiusAtHeight: { _ in 0.48 },
+            heightRange: 0.25...2.20,
+            heightStep: 0.02,
+            angleRangeDeg: -32...32, // only 64° front arc!
+            angleStepDeg: 2.0,
+            viewpointCount: 1
+        )
+
+        let fit = TrunkFittingEngine.fit(
+            points: cloud,
+            targetRayOrigin: SIMD3(0, 1.3, 0),
+            targetRayDirection: SIMD3(0, 0, -1),
+            cameraPositions: [SIMD3(0, 1.3, 0)],
+            heightMode: .dbh130cm
+        )
+
+        XCTAssertTrue(fit.isValid, "Straight-on 64° single-viewpoint scan with both silhouette poles must work without walking around!")
+        XCTAssertEqual(try XCTUnwrap(fit.diameterCm), 96.0, accuracy: 12.0)
+    }
+
     // MARK: - Stage C: Uncompressed LAS 1.2 Round-Trip & Session Cache Lifecycle
 
     func testLAS12WriterRoundTripPreservesExactCountAndMillimeterCoordinates() throws {
