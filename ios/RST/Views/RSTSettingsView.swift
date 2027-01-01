@@ -5,6 +5,7 @@ struct RSTSettingsView: View {
     @State private var showTroubleshooting = false
     @State private var showClearConfirm = false
     @State private var backupURL: URL?
+    @State private var diagLASFiles: [URL] = []
 
     var body: some View {
         NavigationStack {
@@ -66,6 +67,28 @@ struct RSTSettingsView: View {
                         .font(.caption.monospacedDigit())
                 }
 
+                Section("Diagnostik (tillfällig för fälttest)") {
+                    Toggle("Behåll senaste \(DiagnosticLiDARArchive.maxRetainedScans) LiDAR-skanningar (LAS)", isOn: $model.diagnosticKeepLiDAR)
+                    Text("Sparar automatiskt LAS + metadata lokalt (även efter omstart) för felsökning i fält. Stäng av innan publik release.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+
+                    LabeledContent("Sparade diagnostik-LAS", value: "\(diagLASFiles.count) st")
+                        .font(.caption)
+
+                    if !diagLASFiles.isEmpty {
+                        ShareLink(items: diagLASFiles) {
+                            Label("Dela sparade diagnostik-LAS (\(diagLASFiles.count))", systemImage: "square.and.arrow.up")
+                        }
+                        Button(role: .destructive) {
+                            DiagnosticLiDARArchive.clearAll()
+                            diagLASFiles = []
+                        } label: {
+                            Label("Rensa diagnostik-LAS", systemImage: "trash")
+                        }
+                    }
+                }
+
                 Section("Säkerhetskopia & Rensning") {
                     if let backupURL {
                         ShareLink(item: backupURL) {
@@ -108,6 +131,9 @@ struct RSTSettingsView: View {
                 }
             }
             .navigationTitle("Inställningar")
+            .onAppear {
+                diagLASFiles = DiagnosticLiDARArchive.listLASFiles()
+            }
             .alert("Felsökning vid import i Artportalen", isPresented: $showTroubleshooting) {
                 Button("OK", role: .cancel) {}
             } message: {

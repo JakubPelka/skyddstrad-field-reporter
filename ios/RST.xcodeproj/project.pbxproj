@@ -20,6 +20,7 @@
 		76F3530EC6CE9C614160436D /* LiDARScannerViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7EB7A4376B40C85E4C363109 /* LiDARScannerViewModel.swift */; };
 		78189A72D9121C15FF2A40E3 /* existing-trees.sample.geojson in Resources */ = {isa = PBXBuildFile; fileRef = A8CE842CCADFB4DC7484ED79 /* existing-trees.sample.geojson */; };
 		7CD33C36008F8E6CFAA1D440 /* PointCloud3DView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1F7DB170F6E4B18B5DF7DA10 /* PointCloud3DView.swift */; };
+		7F235BAFFAD79AD00E79866A /* DiagnosticLiDARArchive.swift in Sources */ = {isa = PBXBuildFile; fileRef = 557F25A757C11C2B9681835F /* DiagnosticLiDARArchive.swift */; };
 		8017B6BAE055678CD49DFD8D /* RSTApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = C771B92DB98CF757484A6AC8 /* RSTApp.swift */; };
 		8914211002A6F512001AAF05 /* TreeModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0C8592AA1DAEB6377F4677A9 /* TreeModels.swift */; };
 		8B887DB7A0A0CF1791DE1507 /* form-values.json in Resources */ = {isa = PBXBuildFile; fileRef = 019487F61BACD3A8E7FE3CD1 /* form-values.json */; };
@@ -43,6 +44,7 @@
 		19F89B15E9FC5E0821ABD762 /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/AppShortcuts.strings; sourceTree = "<group>"; };
 		1F7DB170F6E4B18B5DF7DA10 /* PointCloud3DView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PointCloud3DView.swift; sourceTree = "<group>"; };
 		21A6B73A100C129378316452 /* RSTLiDARCore */ = {isa = PBXFileReference; lastKnownFileType = folder; name = RSTLiDARCore; path = Packages/RSTLiDARCore; sourceTree = SOURCE_ROOT; };
+		557F25A757C11C2B9681835F /* DiagnosticLiDARArchive.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiagnosticLiDARArchive.swift; sourceTree = "<group>"; };
 		659677276903C45970F7A7E2 /* PerunFooter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerunFooter.swift; sourceTree = "<group>"; };
 		706294B34398B66438EFACEA /* municipalities.scb.geojson */ = {isa = PBXFileReference; path = municipalities.scb.geojson; sourceTree = "<group>"; };
 		776288C8D79D9CAB05A2CE25 /* CrossSection2DView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CrossSection2DView.swift; sourceTree = "<group>"; };
@@ -91,6 +93,7 @@
 			isa = PBXGroup;
 			children = (
 				EA9D0597935472528E3A4E3A /* DataServices.swift */,
+				557F25A757C11C2B9681835F /* DiagnosticLiDARArchive.swift */,
 				056D70278858CF535513420F /* GuidedTreeVoiceSession.swift */,
 				0E53803704023195D3B1BC59 /* LocationAndVoice.swift */,
 				E5BA964F88FE4CB772F3D1EF /* RSTExporter.swift */,
@@ -273,6 +276,7 @@
 			files = (
 				AD42B772392B1B9D99C0FB1D /* CrossSection2DView.swift in Sources */,
 				C8922ED2250C31672439D5AA /* DataServices.swift in Sources */,
+				7F235BAFFAD79AD00E79866A /* DiagnosticLiDARArchive.swift in Sources */,
 				531F83FB80F56B3500C61C93 /* DraftsExportView.swift in Sources */,
 				CA638852EB7879B646CAAD40 /* FieldCaptureView.swift in Sources */,
 				49AE3615AC7D4A61FB744CB5 /* GuidedTreeVoiceSession.swift in Sources */,
@@ -360,7 +364,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 17;
+				CURRENT_PROJECT_VERSION = 18;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				DEVELOPMENT_TEAM = M556G8H97N;
 				ENABLE_DEBUG_DYLIB = NO;
@@ -428,7 +432,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 17;
+				CURRENT_PROJECT_VERSION = 18;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				DEVELOPMENT_TEAM = M556G8H97N;
 				ENABLE_DEBUG_DYLIB = NO;

@@ -116,6 +116,26 @@ final class RSTLocationManager: NSObject, ObservableObject, CLLocationManagerDel
     }
 }
 
+/// Thread-safe gate allowing a single continuously-running `AVAudioEngine` tap to route audio buffers
+/// to the active `SFSpeechAudioBufferRecognitionRequest` (or drop them silently during TTS) with ~0 ms latency.
+final class AudioTapGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var activeRequest: SFSpeechAudioBufferRecognitionRequest?
+
+    func setRequest(_ request: SFSpeechAudioBufferRecognitionRequest?) {
+        lock.lock()
+        activeRequest = request
+        lock.unlock()
+    }
+
+    func append(_ buffer: AVAudioPCMBuffer) {
+        lock.lock()
+        let req = activeRequest
+        lock.unlock()
+        req?.append(buffer)
+    }
+}
+
 /// Non-isolated Swift 6 bridge for Apple Speech & Audio ObjC callbacks that execute on background
 /// TCC/CoreAudio queues (prevents Swift 6 `_dispatch_assert_queue_fail` crashes inside `@MainActor` classes).
 enum AudioSpeechBridge {
@@ -139,6 +159,17 @@ enum AudioSpeechBridge {
         inputNode.removeTap(onBus: 0)
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
             request.append(buffer)
+        }
+    }
+
+    static func installContinuousTap(
+        on inputNode: AVAudioInputNode,
+        format: AVAudioFormat,
+        gate: AudioTapGate
+    ) {
+        inputNode.removeTap(onBus: 0)
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+            gate.append(buffer)
         }
     }
 

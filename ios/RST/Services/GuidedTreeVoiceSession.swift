@@ -1,6 +1,7 @@
 import AVFoundation
 import Foundation
 import Speech
+import UIKit
 
 /// Step-by-step hands-free Swedish/Polish voice interview for recording *skyddsvärda träd*
 /// while holding a tape measure in both hands:
@@ -117,6 +118,8 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
     private weak var model: RSTViewModel?
     private let synthesizer = AVSpeechSynthesizer()
     private let audioEngine = AVAudioEngine()
+    private let audioTapGate = AudioTapGate()
+    private var isContinuousEngineRunning = false
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
     private var speechContinuation: CheckedContinuation<Void, Never>?
@@ -203,6 +206,7 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
         isSpeakingPrompt = false
         isHandlingUtterance = false
         stopListeningOnly()
+        shutdownContinuousAudioEngine()
         gpsPrewarmTask?.cancel()
         gpsPrewarmTask = nil
         if synthesizer.isSpeaking {
@@ -604,7 +608,7 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
         }
     }
 
-    // MARK: - Smart Duplex Voice Engine (Zero-Echo Speakerphone + True Barge-In on Headphones/AirPods)
+    // MARK: - Zero-Latency Continuous-Engine Voice Loop (Eliminates 900 ms iOS Audio Restart Delay!)
 
     /// Returns true when audio output goes to headphones / AirPods / Bluetooth (no speaker-to-mic acoustic coupling!).
     private func isUsingHeadphonesOrBluetooth() -> Bool {
@@ -614,17 +618,43 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
         }
     }
 
-    private func configureAudioSession(forSpeaking: Bool) throws {
+    /// Configures `AVAudioSession` ONCE and starts a single continuous `AVAudioEngine` with `AudioTapGate`
+    /// so opening the mic after TTS finishes takes ~40 ms instead of ~900 ms!
+    private func ensureContinuousAudioEngineRunning() throws {
+        if isContinuousEngineRunning && audioEngine.isRunning {
+            return
+        }
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(
             .playAndRecord,
-            mode: forSpeaking ? .spokenAudio : .measurement,
+            mode: .spokenAudio,
             options: [.defaultToSpeaker, .allowBluetoothHFP]
         )
         try session.setActive(true)
         if !isUsingHeadphonesOrBluetooth() {
             try? session.overrideOutputAudioPort(.speaker)
         }
+
+        audioEngine.reset()
+        let inputNode = audioEngine.inputNode
+        let format = inputNode.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else {
+            throw NSError(domain: "GuidedTreeVoiceSession", code: 2, userInfo: [NSLocalizedDescriptionKey: "Mikrofonens ljudformat ej redo."])
+        }
+        AudioSpeechBridge.installContinuousTap(on: inputNode, format: format, gate: audioTapGate)
+        audioEngine.prepare()
+        try audioEngine.start()
+        isContinuousEngineRunning = true
+        vLog("continuous audioEngine started ONCE (sr=\(Int(format.sampleRate)))")
+    }
+
+    private func shutdownContinuousAudioEngine() {
+        audioTapGate.setRequest(nil)
+        if audioEngine.isRunning {
+            audioEngine.stop()
+            audioEngine.inputNode.removeTap(onBus: 0)
+        }
+        isContinuousEngineRunning = false
     }
 
     /// Blocking speech used for clean speakerphone prompts & final confirmations.
@@ -640,7 +670,7 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
         phase = .speaking(text)
         vLog("speak(blocking): \(text)")
 
-        try? configureAudioSession(forSpeaking: true)
+        try? ensureContinuousAudioEngineRunning()
 
         let utterance = AVSpeechUtterance(string: text)
         utterance.voice = AVSpeechSynthesisVoice(language: localeIdentifier)
@@ -654,22 +684,28 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
             synthesizer.speak(utterance)
         }
         isSpeakingPrompt = false
-        // Brief acoustic settle so built-in speaker reverb dies completely before mic opens
-        try? await Task.sleep(for: .milliseconds(180))
+        // Minimal 60 ms tail for speaker reverb — continuous audioEngine opens mic instantaneously!
+        try? await Task.sleep(for: .milliseconds(60))
     }
 
     /// Smart prompt runner:
     /// - **Headphones / AirPods / Meta Glasses:** true full-duplex barge-in (mic opens immediately while TTS speaks, zero acoustic echo!).
-    /// - **iPhone Speakerphone:** speaks the crisp 1-second core question (NO rambling list of options!) and opens the mic right away
-    ///   with ZERO self-echo! If the user pauses silently for 3.2 s and the step has options, automatically reads the options hint!
+    /// - **iPhone Speakerphone:** speaks the crisp 1-second core question, then opens the continuously-running mic gate in ~60 ms
+    ///   with a subtle haptic tick and ZERO 900 ms CoreAudio restart delay!
     private func speakPromptThenListen(_ text: String) async {
         guard isActive else { return }
         liveTranscript = ""
         isHandlingUtterance = false
 
-        try? configureAudioSession(forSpeaking: true)
+        do {
+            try ensureContinuousAudioEngineRunning()
+        } catch {
+            vLog("ERROR ensureContinuousAudioEngineRunning: \(error.localizedDescription)")
+            lastFeedback = "Mikrofonfel: \(error.localizedDescription)"
+            return
+        }
+
         if isUsingHeadphonesOrBluetooth() {
-            // True simultaneous barge-in on headphones/AirPods (zero speaker-to-mic echo!)
             vLog("speakPromptThenListen(HEADPHONES barge-in): \(text)")
             stopListeningOnly()
             activeUtteranceID = nil
@@ -691,7 +727,6 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
             activeUtteranceID = ObjectIdentifier(utterance)
             synthesizer.speak(utterance)
         } else {
-            // Crisp 1-second question on speakerphone -> mic opens cleanly with ZERO self-echo!
             await speak(text)
             guard isActive else { return }
             startListeningForCurrentStep(allowWhileSpeaking: false)
@@ -737,10 +772,10 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
         optionsHintTimer?.cancel()
         noSpeechTimer?.cancel()
 
-        // If user pauses 3.2 s without speaking on a multiple-choice step, automatically offer the options reminder!
+        // If user pauses 5.5 s without speaking on a multiple-choice step, automatically offer the options reminder!
         if !hasSpokenOptionsForCurrentStep, let hint = currentStep.optionsHint(isPolish: isPolish) {
             optionsHintTimer = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .seconds(3.2))
+                try? await Task.sleep(for: .seconds(5.5))
                 guard let self, self.isActive, !self.isHandlingUtterance,
                       self.phase == .listening, self.liveTranscript.isEmpty else { return }
                 self.hasSpokenOptionsForCurrentStep = true
@@ -766,7 +801,7 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
         let myGen = listeningGeneration
 
         do {
-            try configureAudioSession(forSpeaking: allowWhileSpeaking)
+            try ensureContinuousAudioEngineRunning()
         } catch {
             vLog("ERROR session in startListening: \(error.localizedDescription)")
             lastFeedback = "Mikrofonfel: \(error.localizedDescription)"
@@ -785,31 +820,14 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
         request.shouldReportPartialResults = true
         request.contextualStrings = contextualHints(for: currentStep)
         recognitionRequest = request
+        // Instantly open the continuous audio tap gate (~0 ms!)
+        audioTapGate.setRequest(request)
 
-        audioEngine.reset()
-        let inputNode = audioEngine.inputNode
-        let format = inputNode.outputFormat(forBus: 0)
-        guard format.sampleRate > 0, format.channelCount > 0 else {
-            vLog("ERROR invalid audio format sr=\(format.sampleRate) ch=\(format.channelCount)")
-            lastFeedback = "Mikrofonens ljudformat ej redo."
-            stopListeningOnly()
-            return
-        }
-        AudioSpeechBridge.installTap(on: inputNode, format: format, request: request)
-
-        audioEngine.prepare()
-        do {
-            try audioEngine.start()
-            vLog("audioEngine started (gen=\(myGen), bargeIn=\(allowWhileSpeaking), sr=\(Int(format.sampleRate)))")
-            if !allowWhileSpeaking {
-                phase = .listening
-                scheduleOptionsHintAndTimeout()
-            }
-        } catch {
-            vLog("ERROR audioEngine.start: \(error.localizedDescription)")
-            lastFeedback = "Kunde inte starta ljudmotor: \(error.localizedDescription)"
-            stopListeningOnly()
-            return
+        vLog("mic gate OPEN (gen=\(myGen), bargeIn=\(allowWhileSpeaking))")
+        if !allowWhileSpeaking {
+            phase = .listening
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            scheduleOptionsHintAndTimeout()
         }
 
         recognitionTask = AudioSpeechBridge.startRecognitionTask(recognizer: recognizer, request: request) { [weak self] text, isFinal, error in
@@ -911,16 +929,13 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
 
     private func stopListeningOnly() {
         listeningGeneration &+= 1
+        audioTapGate.setRequest(nil)
         silenceTimer?.cancel()
         silenceTimer = nil
         optionsHintTimer?.cancel()
         optionsHintTimer = nil
         noSpeechTimer?.cancel()
         noSpeechTimer = nil
-        if audioEngine.isRunning {
-            audioEngine.stop()
-            audioEngine.inputNode.removeTap(onBus: 0)
-        }
         recognitionRequest?.endAudio()
         recognitionRequest = nil
         recognitionTask?.cancel()

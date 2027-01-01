@@ -106,8 +106,17 @@ struct LiDARScannerView: View {
     private var topBar: some View {
         HStack(spacing: 8) {
             Button {
-                controller.stopAndReleaseResources()
-                onCancel()
+                if DiagnosticLiDARArchive.isEnabled && controller.pointCount >= 500 {
+                    Task {
+                        let snap = await controller.snapshotCompletedScan()
+                        DiagnosticLiDARArchive.archiveScan(snap, tag: "cancel")
+                        controller.stopAndReleaseResources()
+                        onCancel()
+                    }
+                } else {
+                    controller.stopAndReleaseResources()
+                    onCancel()
+                }
             } label: {
                 Text("Avbryt")
                     .font(.subheadline.weight(.semibold))
@@ -274,6 +283,10 @@ struct LiDARScannerView: View {
             if fit.guidance != .noSuitableTrunkCandidate,
                case .belowMinimumDiameterFilter = fit.guidance {
                 // Already shown above with filter action button
+            } else if fit.guidance == .keepSweepingForCoverage && fit.angularCoverageDegrees > 0 {
+                Text("Skannad båge: \(Int(fit.angularCoverageDegrees.rounded()))° (minst 85° krävs) – ta 1–2 steg åt sidan runt stammen.")
+                    .font(.caption)
+                    .foregroundStyle(.primary)
             } else if fit.guidance != .noSuitableTrunkCandidate {
                 Text(fit.guidance.swedishMessage)
                     .font(.caption)

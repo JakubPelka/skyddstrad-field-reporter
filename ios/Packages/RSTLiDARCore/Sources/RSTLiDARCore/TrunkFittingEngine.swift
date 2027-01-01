@@ -63,7 +63,7 @@ public enum ScanGuidance: Equatable, Sendable {
         case .ambiguousTarget:
             return "Flera stammar eller sly i vägen – sikta tydligare på målstammen."
         case .keepSweepingForCoverage:
-            return "Otillräcklig täckning – gå långsamt runt en bit av stammen."
+            return "Behöver mer av omkretsen (minst ~85°) – ta 1–2 steg åt sidan runt stammen."
         case .moveAroundAnotherSide:
             return "Preliminärt mått klart – visa en sida till för högre säkerhet."
         case .readyProvisional:
@@ -226,7 +226,7 @@ public enum TrunkFittingEngine {
         public var minFilterDiameterCm: Double? = Config.defaultLowerFilterDiameterCm
         public var sliceHalfThicknessMeters: Double = 0.05 // 10 cm slice thickness
         public var targetCorridorRadiusMeters: Double = 2.9
-        public var minArcDegreesForProvisional: Double = 55.0
+        public var minArcDegreesForProvisional: Double = 85.0
         public var minInliersForFit: Int = 20
 
         public init(

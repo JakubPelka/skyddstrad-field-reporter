@@ -53,6 +53,11 @@ final class RSTViewModel: ObservableObject {
     @Published var lidarMinFilterDiameterCm: Double {
         didSet { UserDefaults.standard.set(lidarMinFilterDiameterCm, forKey: "rst.lidarMinFilterDiameterCm") }
     }
+    /// Temporary diagnostic toggle: retain up to 10 recent LiDAR `.las` scans across app launches for field tuning.
+    /// Turn OFF before App Store release to enforce strict session-only ephemeral cleanup.
+    @Published var diagnosticKeepLiDAR: Bool {
+        didSet { UserDefaults.standard.set(diagnosticKeepLiDAR, forKey: "rst.diagnosticKeepLiDAR") }
+    }
 
     var lidarConfig: TrunkFittingEngine.Config {
         TrunkFittingEngine.Config(
@@ -83,6 +88,7 @@ final class RSTViewModel: ObservableObject {
         self.lidarMinFilterEnabled = ud.object(forKey: "rst.lidarMinFilterEnabled") as? Bool ?? true
         let savedMinD = ud.object(forKey: "rst.lidarMinFilterDiameterCm") as? Double
         self.lidarMinFilterDiameterCm = savedMinD ?? TrunkFittingEngine.Config.defaultLowerFilterDiameterCm
+        self.diagnosticKeepLiDAR = ud.object(forKey: "rst.diagnosticKeepLiDAR") as? Bool ?? true
     }
 
     func refreshDrafts() async {
@@ -227,6 +233,9 @@ final class RSTViewModel: ObservableObject {
     /// Commits a valid on-device LiDAR estimate directly into the editable `Stamomkrets` field
     /// without altering GPS coordinates, locality, or unrelated export fields.
     func applyLiDARScan(_ scan: CompletedLiDARScan) {
+        if diagnosticKeepLiDAR {
+            DiagnosticLiDARArchive.archiveScan(scan, tag: "commit")
+        }
         guard scan.fit.isValid, let cm = scan.fit.roundedCircumferenceCm else { return }
         lastCompletedLiDARScan = scan
         currentDraft.stemCircumferenceCm = cm
