@@ -1183,14 +1183,11 @@ public enum TrunkFittingEngine {
         slicePts.sort { ($0.uv.x, $0.uv.y) < ($1.uv.x, $1.uv.y) }
 
         let rawCoords = slicePts.map(\.uv)
-        // 2D Grid-Accelerated Radius Outlier Removal (ROR): strips sparse twigs, leaves, and flying edge pixels
-        // while keeping the dense solid bark surface intact!
-        let denoisedSlicePts = filterDenseSlicePoints(slicePts, minRequired: config.minInliersForFit)
-        let coords = denoisedSlicePts.map(\.uv)
-        let n = coords.count
 
-        // Project camera viewpoint(s) into the slice (u, v) plane BEFORE RANSAC so RANSAC strictly
-        // rejects concave room/bush hypotheses instead of letting them beat a genuine convex trunk!
+        // Project camera viewpoint(s) into the slice (u, v) plane BEFORE denoising & RANSAC so we can:
+        // 1) Strip per-viewpoint LiDAR depth-bleed "comet tails" shooting straight back behind trunk edges,
+        // 2) Strictly reject concave room/bush hypotheses inside RANSAC,
+        // 3) Enforce the free-space optical silhouette law (circle cannot protrude into empty air!).
         func projectToSlice(_ worldPt: SIMD3<Float>) -> SIMD2<Double> {
             let rel = worldPt - sliceOriginWorld
             return SIMD2<Double>(Double(simd_dot(rel, uAxis)), Double(simd_dot(rel, vAxis)))
@@ -1200,10 +1197,26 @@ public enum TrunkFittingEngine {
             ? [targetCam2D]
             : cameraPositions.map(projectToSlice)
 
-        // Optional Silhouette Both-Poles ("oba bieguny") radius bound:
-        // When viewing from a compact vantage (single side / 1–2 steps, camera spread < 0.9 m) where BOTH left and right
-        // edges of the trunk fit inside FOV with the front nose near the middle, `R = d_front * sin(α) / (1 - sin(α))`
-        // prevents narrow partial arcs from ballooning outside the visible bark outline!
+        // Stage 1: Per-viewpoint angular ray comet-tail stripping (eliminates 30–95 cm depth-bleed streaks
+        // behind left/right trunk edges caused by grazing dToF mixed pixels!).
+        let tailStrippedPts = stripDepthBleedCometTails(
+            slicePts,
+            allCams2D: allCams2D,
+            targetCam2D: targetCam2D,
+            hasExplicitCameras: !cameraPositions.isEmpty,
+            minRequired: config.minInliersForFit
+        )
+
+        // Stage 2: 2D Grid-Accelerated Radius Outlier Removal (ROR): strips sparse twigs and floating noise
+        // while keeping the dense solid bark surface intact!
+        let denoisedSlicePts = filterDenseSlicePoints(tailStrippedPts, minRequired: config.minInliersForFit)
+        let coords = denoisedSlicePts.map(\.uv)
+        let n = coords.count
+
+        // Stage 3: Free-Space Optical Silhouette Constraint ("oba bieguny"):
+        // When viewing from a compact vantage (single side / 1–2 steps, camera spread < 0.95 m) where BOTH left
+        // and right trunk edges sit cleanly inside FOV with open air / distant background outside them,
+        // NO valid trunk cylinder may protrude into empty sky past `[θ_min, θ_max]`!
         let camSpread: Double = {
             guard allCams2D.count >= 2 else { return 0 }
             var maxD = 0.0
@@ -1217,12 +1230,36 @@ public enum TrunkFittingEngine {
         let silhouetteEstimate: SilhouetteEstimate? = camSpread < 0.95
             ? estimateSilhouetteBothPolesRadius(coords: coords, camera2D: targetCam2D, config: config)
             : nil
+        let hasStrictSilhouette = silhouetteEstimate?.bothEdgesOpenAir ?? false
         let effectiveMinR = silhouetteEstimate.map {
-            max(config.minRadiusMeters, $0.tangentRadiusMeters * ($0.reachedTangentPoles ? 0.72 : 0.80))
+            max(config.minRadiusMeters, $0.tangentRadiusMeters * (hasStrictSilhouette ? 0.92 : 0.82))
         } ?? config.minRadiusMeters
         let effectiveMaxR = silhouetteEstimate.flatMap {
-            $0.reachedTangentPoles ? min(config.maxRadiusMeters, $0.tangentRadiusMeters * 1.24) : nil
+            hasStrictSilhouette ? min(config.maxRadiusMeters, $0.tangentRadiusMeters * 1.20) : nil
         } ?? config.maxRadiusMeters
+
+        @inline(__always)
+        func wrapAngle(_ a: Double) -> Double {
+            var d = a
+            while d > .pi { d -= 2.0 * .pi }
+            while d < -.pi { d += 2.0 * .pi }
+            return d
+        }
+
+        // Verifies that a candidate cylinder `(c, r)` does not protrude into empty air outside visible bark edges.
+        @inline(__always)
+        func satisfiesFreeSpaceSilhouette(_ c: SIMD2<Double>, _ r: Double) -> Bool {
+            guard let sil = silhouetteEstimate, sil.bothEdgesOpenAir else { return true }
+            let dCam = hypot(c.x - targetCam2D.x, c.y - targetCam2D.y)
+            guard dCam > r * 1.04 else { return false }
+            let phiCenter = atan2(c.y - targetCam2D.y, c.x - targetCam2D.x)
+            let phiHalf = asin(min(0.99, r / dCam))
+            let centerShift = abs(wrapAngle(phiCenter - sil.centerAngleWorld))
+            let maxCenterShift = max(0.018, sil.halfAngleRad * 0.28)
+            let maxHalfAngle = sil.halfAngleRad * 1.20 + 0.012
+            let minHalfAngle = sil.halfAngleRad * 0.88 - 0.008
+            return centerShift <= maxCenterShift && phiHalf <= maxHalfAngle && phiHalf >= minHalfAngle
+        }
 
         // Gate A (Pre-RANSAC Flat-Wall Gate): if the slice points themselves are strongly planar/linear,
         // do NOT even attempt to force a huge circle through a flat wall!
@@ -1259,6 +1296,41 @@ public enum TrunkFittingEngine {
         var sawOnlyConcave = false
 
         let iterations = min(380, max(160, rn * 2))
+
+        // Seed exact optical silhouette cylinder hypothesis (plus small radius perturbations) BEFORE random triplets
+        // so straight-on scans of Ø 30–60 cm trees with LiDAR depth-slab thickness always evaluate the dead-center fit!
+        if let sil = silhouetteEstimate, sil.bothEdgesOpenAir {
+            let dirX = cos(sil.centerAngleWorld)
+            let dirY = sin(sil.centerAngleWorld)
+            for scale in [0.92, 1.0, 1.08] {
+                let rSeed = sil.tangentRadiusMeters * scale
+                guard rSeed >= effectiveMinR && rSeed <= effectiveMaxR else { continue }
+                let cSeed = SIMD2<Double>(
+                    targetCam2D.x + (sil.frontDistMeters + rSeed) * dirX,
+                    targetCam2D.y + (sil.frontDistMeters + rSeed) * dirY
+                )
+                guard satisfiesFreeSpaceSilhouette(cSeed, rSeed) else { continue }
+                let tol = max(0.025, min(0.050, rSeed * 0.08))
+                var inlierCount = 0
+                var errSum = 0.0
+                for p in ransacCoords {
+                    let err = abs(hypot(p.x - cSeed.x, p.y - cSeed.y) - rSeed)
+                    if err <= tol {
+                        inlierCount += 1
+                        errSum += err
+                    }
+                }
+                if inlierCount >= minRansacInliers {
+                    let score = Double(inlierCount) - (errSum / tol) * 0.55
+                    if score > bestScore {
+                        bestScore = score
+                        bestCenter = cSeed
+                        bestRadius = rSeed
+                    }
+                }
+            }
+        }
+
         for _ in 0..<iterations {
             let i0 = Int(rng.next() % UInt64(rn))
             let i1 = Int(rng.next() % UInt64(rn))
@@ -1268,10 +1340,10 @@ public enum TrunkFittingEngine {
             guard let (c, r) = circumcircle(ransacCoords[i0], ransacCoords[i1], ransacCoords[i2]),
                   r >= config.minRadiusMeters, r <= config.maxRadiusMeters else { continue }
 
-            // Enforce silhouette tangent-ray bounds:
-            // - When both grazing poles are captured: tight upper+lower clamp prevents single-side ballooning.
-            // - When only a front cap is captured: tangent radius is a strict geometric lower bound only.
+            // Enforce silhouette tangent-ray & free-space optical bounds:
+            // Circle can NEVER balloon or shift sideways into empty sky past the visible bark edges!
             guard r >= effectiveMinR && r <= effectiveMaxR else { continue }
+            guard satisfiesFreeSpaceSilhouette(c, r) else { continue }
 
             // If we already have a consensus stem axis from Pass 1, keep candidate circles anchored to this stem!
             if let expC = expectedCenter2D, let expR = expectedRadius {
@@ -1360,15 +1432,20 @@ public enum TrunkFittingEngine {
         let inliers = coords.filter { abs(hypot($0.x - bestCenter.x, $0.y - bestCenter.y) - bestRadius) <= initialTol }
         guard inliers.count >= config.minInliersForFit else { return .rejectedNonCylindrical("För få inliers för stam") }
 
-        let (refinedCenter, refinedRadius) = refineCircleGaussNewton(
+        let (gnCenter, gnRadius) = refineCircleGaussNewton(
             points: inliers,
             initialCenter: bestCenter,
             initialRadius: bestRadius,
             minRadius: effectiveMinR,
             maxRadius: effectiveMaxR
         )
+        // If Gauss-Newton drifted sideways outside the open-air silhouette corridor due to depth-slab noise,
+        // keep the free-space-verified RANSAC/silhouette circle so the ring never sticks into empty sky!
+        let (refinedCenter, refinedRadius): (SIMD2<Double>, Double) = satisfiesFreeSpaceSilhouette(gnCenter, gnRadius)
+            ? (gnCenter, gnRadius)
+            : (bestCenter, bestRadius)
 
-        // Final inlier/outlier partition (tightened so branches outside the trunk outline remain outliers!)
+        // Final inlier/outlier partition (evaluated on comet-tail-stripped points so tails don't inflate RMS/coverage!)
         let finalTol = max(0.032, min(0.075, refinedRadius * 0.095))
         var finalInliers: [SIMD2<Double>] = []
         var finalInlierItems: [(uv: SIMD2<Double>, vp: UInt16)] = []
@@ -1376,7 +1453,7 @@ public enum TrunkFittingEngine {
         var sliceViewpoints = Set<UInt16>()
         var sqErrSum = 0.0
 
-        for item in slicePts {
+        for item in tailStrippedPts {
             let err = abs(hypot(item.uv.x - refinedCenter.x, item.uv.y - refinedCenter.y) - refinedRadius)
             if err <= finalTol {
                 finalInliers.append(item.uv)
@@ -1394,9 +1471,14 @@ public enum TrunkFittingEngine {
 
         // Gate B (Post-Refinement Planarity / Flat-Wall Gate):
         // A genuine curved trunk MUST beat a straight line by a clear margin AND exhibit genuine curvature sagitta!
+        // For narrow straight-on trunks (<= 85 cm chord) with verified open air on BOTH left & right edges,
+        // allow slightly tighter line-vs-circle gain since a thin Ø 35–45 cm trunk's sagitta is only 4–6 cm against ~2 cm LiDAR noise.
         let inlierLineStats = fit2DLinePCA(finalInliers)
+        let isVerifiedFreeStandingTrunk = hasStrictSilhouette && inlierLineStats.chordSpan <= 0.85
+        let minLineGain = isVerifiedFreeStandingTrunk ? 1.12 : 1.40
+        let minLineRmsFloor = isVerifiedFreeStandingTrunk ? 0.011 : 0.014
         if inlierLineStats.perpDepth90 < max(0.018, 0.070 * inlierLineStats.chordSpan)
-            || inlierLineStats.rms <= max(0.014, rms * 1.40) {
+            || inlierLineStats.rms <= max(minLineRmsFloor, rms * minLineGain) {
             return .rejectedNonCylindrical("Plan yta / vägg (rak profil)")
         }
 
@@ -1533,11 +1615,107 @@ public enum TrunkFittingEngine {
             observedArcPerimeterMeters: observedArcPerimeter,
             isIrregularCrossSection: isIrregular,
             independentViewpointsInSlice: sliceViewpoints.count,
-            hasBothSilhouettePoles: silhouetteEstimate?.reachedTangentPoles ?? false
+            hasBothSilhouettePoles: hasStrictSilhouette
         ))
     }
 
-    // MARK: - 2D Radius Outlier Removal (ROR) & Silhouette Both-Poles Tangent-Ray Bound
+    // MARK: - Per-Viewpoint Ray Comet-Tail Stripping, 2D ROR & Free-Space Optical Silhouette
+
+    /// Strips LiDAR mixed-pixel / grazing-angle depth-bleed "comet tails" streaming straight backward
+    /// along camera rays behind trunk silhouette edges (observed up to 40–95 cm deep in real iPhone 16 Pro scans!).
+    /// Because a solid opaque tree trunk has only ONE visible bark surface per camera ray from any single viewpoint,
+    /// points trailing continuously > 10 cm behind the leading bark surface in the same 0.5° ray are physical artifacts.
+    private static func stripDepthBleedCometTails(
+        _ slicePts: [(uv: SIMD2<Double>, vp: UInt16)],
+        allCams2D: [SIMD2<Double>],
+        targetCam2D: SIMD2<Double>,
+        hasExplicitCameras: Bool,
+        minRequired: Int
+    ) -> [(uv: SIMD2<Double>, vp: UInt16)] {
+        guard slicePts.count >= max(40, minRequired * 2) else { return slicePts }
+
+        // Group by viewpoint so multi-viewpoint wrap-around points are evaluated against their OWN camera!
+        var byVP: [UInt16: [(uv: SIMD2<Double>, vp: UInt16)]] = [:]
+        for item in slicePts {
+            byVP[item.vp, default: []].append(item)
+        }
+        // If multiple viewpoints exist WITHOUT explicit camera positions (e.g. legacy 360° synthetic test),
+        // we don't know where each viewpoint stood — skip ray-tail stripping rather than clipping the far side!
+        guard hasExplicitCameras || byVP.count == 1 else { return slicePts }
+
+        var kept: [(uv: SIMD2<Double>, vp: UInt16)] = []
+        kept.reserveCapacity(slicePts.count)
+
+        let binScale = 720.0 / (2.0 * .pi) // 0.5° angular ray bins
+
+        for (vp, items) in byVP {
+            guard items.count >= 20 else {
+                kept.append(contentsOf: items)
+                continue
+            }
+            let vpIdx = Int(vp)
+            let cam = (hasExplicitCameras && vpIdx < allCams2D.count) ? allCams2D[vpIdx] : targetCam2D
+
+            var rays: [Int: [(item: (uv: SIMD2<Double>, vp: UInt16), dist: Double)]] = [:]
+            rays.reserveCapacity(items.count / 2)
+            for item in items {
+                let dx = item.uv.x - cam.x
+                let dy = item.uv.y - cam.y
+                let d = hypot(dx, dy)
+                var ang = atan2(dy, dx)
+                if ang < 0 { ang += 2.0 * .pi }
+                let b = Int(floor(ang * binScale))
+                rays[b, default: []].append((item, d))
+            }
+
+            for (_, rayPts) in rays {
+                guard rayPts.count >= 4 else {
+                    for entry in rayPts { kept.append(entry.item) }
+                    continue
+                }
+                let sorted = rayPts.sorted { $0.dist < $1.dist }
+                let raySpread = sorted.last!.dist - sorted.first!.dist
+                // Clean bark surface without a depth-bleed tail (<= 16 cm radial spread): keep intact!
+                guard raySpread > 0.16 else {
+                    for entry in sorted { kept.append(entry.item) }
+                    continue
+                }
+                // Leading bark depth = ~10th percentile (skips 1–2 lone foreground twigs while staying strictly
+                // on the front bark even when an edge ray contains a heavy comet tail behind it!)
+                let leadIdx = min(2, sorted.count / 10)
+                let dLead = sorted[leadIdx].dist
+                let maxBarkDepth = dLead + 0.10
+
+                if hasExplicitCameras {
+                    // Single viewpoint seeing an opaque trunk: keep only the front bark shell along this ray!
+                    for entry in sorted where entry.dist <= maxBarkDepth {
+                        kept.append(entry.item)
+                    }
+                } else {
+                    // Legacy single-camera fallback (e.g. replaying 360° .las without viewpoint tags):
+                    // Strip contiguous comet tails (extending > 10 cm behind dLead), while keeping a genuinely
+                    // separate far-side bark shell separated by a hollow > 0.18 m interior gap!
+                    var prevDist = sorted[0].dist
+                    var inCometTail = false
+                    for entry in sorted {
+                        let gap = entry.dist - prevDist
+                        if entry.dist <= maxBarkDepth {
+                            kept.append(entry.item)
+                            inCometTail = false
+                        } else if gap > 0.18 {
+                            kept.append(entry.item)
+                            inCometTail = false
+                        } else if !inCometTail {
+                            inCometTail = true
+                        }
+                        prevDist = entry.dist
+                    }
+                }
+            }
+        }
+
+        return kept.count >= minRequired ? kept : slicePts
+    }
 
     /// O(N) 2D grid-accelerated Radius Outlier Removal (4 cm cells, 3x3 neighborhood = ±6 cm).
     /// Eliminates sparse floating twigs, leafless branches, and LiDAR edge-bleed pixels while
@@ -1589,16 +1767,17 @@ public enum TrunkFittingEngine {
     }
 
     private struct SilhouetteEstimate {
+        let centerAngleWorld: Double
+        let halfAngleRad: Double
+        let frontDistMeters: Double
         let tangentRadiusMeters: Double
-        let reachedTangentPoles: Bool
+        let bothEdgesOpenAir: Bool
     }
 
-    /// Computes an exact tangent-ray silhouette radius estimate `R = d_front * sin(α) / (1 - sin(α))`
-    /// when a symmetric foreground trunk arc is visible from a compact viewpoint:
-    /// - Total angular width `2α` fits comfortably inside camera FOV (`4° ... 48°`),
-    /// - The closest front bark ("nose") sits near the middle of `[θ_min, θ_max]` (`25% ... 75%`),
-    /// - Checks left & right edge depth recession `s / halfWidth >= 0.48` to distinguish true grazing
-    ///   tangent poles (tight upper+lower radius clamp) from narrower front caps (lower bound only).
+    /// Computes an exact tangent-ray optical silhouette estimate `R = d_front * sin(α) / (1 - sin(α))`
+    /// from the comet-tail-stripped foreground trunk cluster and checks whether BOTH left & right
+    /// silhouette edges are bounded by open air / distant background (zero foreground obstacles in the
+    /// adjacent 1°–5° outer margin).
     private static func estimateSilhouetteBothPolesRadius(
         coords: [SIMD2<Double>],
         camera2D: SIMD2<Double>,
@@ -1631,16 +1810,15 @@ public enum TrunkFittingEngine {
             return (diff, item.dist)
         }
 
-        // Reject if points wrap around the camera (> 120° span -> camera surrounded or full multi-side cloud)
         let sortedDists = relPolar.map(\.dist).sorted()
         let dFront = sortedDists[max(0, Int(Double(sortedDists.count) * 0.05))]
 
         // Isolate foreground trunk depth band (excludes distant background trees/walls behind the trunk)
-        let trunkDepthBand = relPolar.filter { $0.dist <= dFront + 1.35 }
+        let trunkDepthBand = relPolar.filter { $0.dist <= dFront + 0.90 }
         guard trunkDepthBand.count >= 25 else { return nil }
 
-        // Keep only the largest contiguous angular cluster (bin = 2°) so an adjacent bush separated by air doesn't widen α!
-        let binDeg = 2.0
+        // Keep only the largest contiguous angular cluster (bin = 1.5°) so an adjacent bush separated by air doesn't widen α!
+        let binDeg = 1.5
         let binRad = binDeg * .pi / 180.0
         var angBins: [Int: [(relAng: Double, dist: Double)]] = [:]
         for p in trunkDepthBand {
@@ -1653,7 +1831,7 @@ public enum TrunkFittingEngine {
         var clusters: [[Int]] = []
         var cur: [Int] = [occupiedBins[0]]
         for b in occupiedBins.dropFirst() {
-            if b - cur.last! <= 2 { // allow tiny 2° bark fissure gap
+            if b - cur.last! <= 2 { // allow tiny 1.5–3° bark fissure gap
                 cur.append(b)
             } else {
                 clusters.append(cur)
@@ -1672,23 +1850,24 @@ public enum TrunkFittingEngine {
         guard mainPts.count >= 25 else { return nil }
 
         let sortedAngles = mainPts.map(\.relAng).sorted()
-        let thetaMin = sortedAngles[max(0, Int(Double(sortedAngles.count) * 0.02))]
-        let thetaMax = sortedAngles[min(sortedAngles.count - 1, Int(Double(sortedAngles.count) * 0.98))]
+        let thetaMin = sortedAngles[max(0, Int(Double(sortedAngles.count) * 0.01))]
+        let thetaMax = sortedAngles[min(sortedAngles.count - 1, Int(Double(sortedAngles.count) * 0.99))]
         let spanRad = thetaMax - thetaMin
         let spanDeg = spanRad * 180.0 / .pi
 
         // Must fit cleanly inside camera FOV (both poles visible!)
         guard spanDeg >= 4.0 && spanDeg <= 48.0 else { return nil }
 
-        // Front nose (closest 12% of main cluster) must sit near the middle of [thetaMin, thetaMax]
+        // Front nose (closest 15% of main cluster) must sit near the middle of [thetaMin, thetaMax]
         let byDist = mainPts.sorted { $0.dist < $1.dist }
-        let noseCount = max(5, byDist.count / 8)
+        let noseCount = max(5, Int(Double(byDist.count) * 0.15))
         let noseAngles = byDist.prefix(noseCount).map(\.relAng).sorted()
         let thetaNose = noseAngles[noseAngles.count / 2]
         let noseFrac = (thetaNose - thetaMin) / max(1e-5, spanRad)
-        guard noseFrac >= 0.25 && noseFrac <= 0.75 else { return nil }
+        guard noseFrac >= 0.22 && noseFrac <= 0.78 else { return nil }
 
-        let mainFrontDist = byDist[max(0, Int(Double(byDist.count) * 0.05))].dist
+        // Use 15th percentile front distance (stable against 1–2 cm jitter & leading lichen/moss flakes)
+        let mainFrontDist = byDist[max(0, Int(Double(byDist.count) * 0.15))].dist
         let alpha = spanRad * 0.5
         let sinA = sin(alpha)
         guard sinA > 0.02 && sinA < 0.75 else { return nil }
@@ -1696,21 +1875,29 @@ public enum TrunkFittingEngine {
         let rSil = (mainFrontDist * sinA) / (1.0 - sinA)
         guard rSil >= config.minRadiusMeters && rSil <= config.maxRadiusMeters else { return nil }
 
-        // Check whether BOTH left & right outer edges genuinely curved back toward the grazing tangent poles
-        // (depth recession s_edge = d_edge - d_front vs apparent half-width w = d_edge * sin(α)).
-        // For a true ≥ 100° arc approaching the poles, s/w >= 0.48; for a narrow 60° front cap, s/w ~ 0.30.
-        let byAngle = mainPts.sorted { $0.relAng < $1.relAng }
-        let edgeCount = max(3, byAngle.count / 10)
-        let leftDists = byAngle.prefix(edgeCount).map(\.dist).sorted()
-        let rightDists = byAngle.suffix(edgeCount).map(\.dist).sorted()
-        let dLeft = leftDists[leftDists.count / 2]
-        let dRight = rightDists[rightDists.count / 2]
-        let halfWidth = max(0.05, ((dLeft + dRight) * 0.5) * sinA)
-        let leftRatio = (dLeft - mainFrontDist) / halfWidth
-        let rightRatio = (dRight - mainFrontDist) / halfWidth
-        let reachedPoles = min(leftRatio, rightRatio) >= 0.48
+        // Check whether BOTH outer 1°..5° flanks outside `[thetaMin, thetaMax]` are clear open air
+        // (no foreground obstacle within `mainFrontDist + 0.55 m`), proving both silhouette poles are unoccluded!
+        let deg1 = 1.0 * .pi / 180.0
+        let deg5 = 5.0 * .pi / 180.0
+        let fgCut = mainFrontDist + 0.55
+        var leftBlockers = 0
+        var rightBlockers = 0
+        for p in relPolar where p.dist <= fgCut {
+            if p.relAng < thetaMin - deg1 && p.relAng >= thetaMin - deg5 {
+                leftBlockers += 1
+            } else if p.relAng > thetaMax + deg1 && p.relAng <= thetaMax + deg5 {
+                rightBlockers += 1
+            }
+        }
+        let bothOpen = leftBlockers <= 2 && rightBlockers <= 2
 
-        return SilhouetteEstimate(tangentRadiusMeters: rSil, reachedTangentPoles: reachedPoles)
+        return SilhouetteEstimate(
+            centerAngleWorld: meanAngle + (thetaMin + thetaMax) * 0.5,
+            halfAngleRad: alpha,
+            frontDistMeters: mainFrontDist,
+            tangentRadiusMeters: rSil,
+            bothEdgesOpenAir: bothOpen
+        )
     }
 
     // MARK: - Geometric Anti-False-Positive Helpers & Confidence Scoring

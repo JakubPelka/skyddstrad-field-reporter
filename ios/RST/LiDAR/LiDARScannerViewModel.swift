@@ -285,9 +285,11 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
             }
         }
 
-        // Only accumulate points when AR tracking is normal (prevents drift corruption!)
+        // Prefer RAW unsmoothed `sceneDepth` over `smoothedSceneDepth`!
+        // Apple's `smoothedSceneDepth` blurs depth across sharp foreground-to-sky trunk silhouettes,
+        // painting 40–95 cm "comet tails" behind left & right bark edges even at high confidence.
         guard case .normal = trackingState,
-              let sceneDepth = frame.smoothedSceneDepth ?? frame.sceneDepth else {
+              let sceneDepth = frame.sceneDepth ?? frame.smoothedSceneDepth else {
             processingQueue.async { [weak self] in
                 self?.trackingNormalSince = nil
                 self?.lastCameraTransform = nil
@@ -576,13 +578,13 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
         // Adaptive hybrid scan:
         // - Central target corridor (18%..82% x 12%..88%) at high confidence & <= 3.1m: stride 2 (4x denser bark!)
         // - Periphery / medium confidence: stride 4; distant > 3.1m: stride 8 (saves voxel budget for the trunk)
-        for y in Swift.stride(from: 1, to: height - 1, by: 2) {
+        for y in Swift.stride(from: 2, to: height - 2, by: 2) {
             let depthRow = depthBase.advanced(by: y * depthRowBytes).assumingMemoryBound(to: Float32.self)
             let confRow = confBase?.advanced(by: y * confRowBytes).assumingMemoryBound(to: UInt8.self)
             let v = (Float(y) + 0.5) / Float(height)
             let inCenterV = v >= 0.12 && v <= 0.88
 
-            for x in Swift.stride(from: 1, to: width - 1, by: 2) {
+            for x in Swift.stride(from: 2, to: width - 2, by: 2) {
                 let d = depthRow[x]
                 guard d.isFinite, d >= 0.35, d <= 4.0 else { continue }
 
@@ -595,24 +597,34 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
 
                 if !denseAllowed {
                     // Outside dense stem corridor: keep only stride-4 grid (or stride-8 past 3.1 m)
-                    guard ((x - 1) % 4 == 0) && ((y - 1) % 4 == 0) else { continue }
-                    if d > 3.1 && (((x - 1) % 8 != 0) || ((y - 1) % 8 != 0)) { continue }
+                    guard ((x - 2) % 4 == 0) && ((y - 2) % 4 == 0) else { continue }
+                    if d > 3.1 && (((x - 2) % 8 != 0) || ((y - 2) % 8 != 0)) { continue }
                 }
 
-                // 4-neighbor depth jump check:
-                // 1) Reject LiDAR depth-bleed "flying edge pixels" (medium confidence sitting on a sharp jump!)
-                // 2) Detect high-confidence foreground trunk silhouette boundaries for RGB optical edge snapping
+                // 1-pixel and 2-pixel depth-ramp / comet-tail rejection (runs for ALL confidences, including .high!):
+                // If this pixel sits partway down a monotonic depth ramp between a closer bark surface and deeper sky/background,
+                // it is a dToF mixed-pixel artifact — drop it BEFORE it can paint a tail behind the trunk!
                 let dL = depthRow[x - 1]
                 let dR = depthRow[x + 1]
                 let dU = depthAt(x, y - 1)
                 let dD = depthAt(x, y + 1)
+                let dL2 = depthRow[x - 2]
+                let dR2 = depthRow[x + 2]
+                let dU2 = depthAt(x, y - 2)
+                let dD2 = depthAt(x, y + 2)
+
+                let rampH = (dL < d - 0.12 && dR > d + 0.12) || (dR < d - 0.12 && dL > d + 0.12)
+                    || (dL2 < d - 0.18 && dR2 > d + 0.18) || (dR2 < d - 0.18 && dL2 > d + 0.18)
+                let rampV = (dU < d - 0.12 && dD > d + 0.12) || (dD < d - 0.12 && dU > d + 0.12)
+                    || (dU2 < d - 0.18 && dD2 > d + 0.18) || (dD2 < d - 0.18 && dU2 > d + 0.18)
+                if rampH || rampV { continue }
 
                 if conf == .medium {
                     let maxJump = max(
                         max(abs(dL - d), abs(dR - d)),
                         max(abs(dU - d), abs(dD - d))
                     )
-                    if maxJump > 0.25 { continue }
+                    if maxJump > 0.22 { continue }
                 }
 
                 let (r, g, b, hasCol) = sampleRGB(u: u, v: v)
@@ -628,18 +640,17 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
                 ))
 
                 // Lightweight RGB-guided silhouette edge snapping (sub-pixel optical edge refinement):
-                // When a high-confidence foreground bark pixel sits next to a sharp background depth drop (>= 0.45 m),
-                // locate the steepest luminance gradient in the high-res RGB strip between the two depth pixels (~3 mm accuracy)
-                // and emit the exact optical silhouette edge at the measured foreground bark depth `d`.
+                // ONLY fires when the pixel sits on a flat foreground bark shelf (opposite neighbor within 8 cm)
+                // next to a sharp background drop (>= 0.45 m) — guarantees we snap to real bark, NEVER a depth ramp!
                 if denseAllowed && canSampleRGB {
-                    let neighbors: [(Int, Int, Float)] = [
-                        (x - 1, y, dL), (x + 1, y, dR), (x, y - 1, dU), (x, y + 1, dD)
+                    let edgeChecks: [(nx: Int, ny: Int, dn: Float, dOpp: Float)] = [
+                        (x - 1, y, dL, dR), (x + 1, y, dR, dL), (x, y - 1, dU, dD), (x, y + 1, dD, dU)
                     ]
-                    for (nx, ny, dn) in neighbors {
-                        guard !dn.isFinite || (dn - d) >= 0.45 else { continue }
-                        let nu = (Float(nx) + 0.5) / Float(width)
-                        let nv = (Float(ny) + 0.5) / Float(height)
-                        // Scan 8 RGB samples from foreground pixel toward background neighbor
+                    for check in edgeChecks {
+                        guard (!check.dn.isFinite || (check.dn - d) >= 0.45),
+                              check.dOpp.isFinite, abs(check.dOpp - d) <= 0.08 else { continue }
+                        let nu = (Float(check.nx) + 0.5) / Float(width)
+                        let nv = (Float(check.ny) + 0.5) / Float(height)
                         var prevL = sampleLuma(u: u, v: v)
                         var bestGrad = 0
                         var bestT: Float = 0.25
@@ -651,7 +662,7 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
                             let grad = abs(curL - prevL)
                             if grad > bestGrad {
                                 bestGrad = grad
-                                bestT = max(0.08, t - 0.08) // stay strictly on foreground bark side of optical edge!
+                                bestT = max(0.08, t - 0.08)
                             }
                             prevL = curL
                         }

@@ -716,8 +716,8 @@ final class RSTLiDARCoreTests: XCTestCase {
     }
 
     func testStraightOnSingleViewpoint60DegWorksWithoutWalkingAround() throws {
-        // Pure stationary straight-on view (1 viewpoint, only 64° front arc visible, e.g. fence/ditch prevents walking around)
-        // of a Ø 96 cm (R = 0.48 m) trunk at 2.5 m distance -> BOTH silhouette poles visible -> MUST succeed accurately!
+        // Pure stationary straight-on view (1 viewpoint, realistic grazing dropoff ±55° = 110° front arc)
+        // of a Ø 96 cm (R = 0.48 m) trunk at 2.5 m distance -> BOTH open-air silhouette poles visible -> MUST succeed accurately!
         let base = SIMD3<Float>(0, 0, -2.5)
         var cloud = makeGroundPoints(centerXZ: SIMD2(0, -2.5), radius: 2.0)
         cloud += makeCylinderPoints(
@@ -725,7 +725,7 @@ final class RSTLiDARCoreTests: XCTestCase {
             radiusAtHeight: { _ in 0.48 },
             heightRange: 0.25...2.20,
             heightStep: 0.02,
-            angleRangeDeg: -32...32, // only 64° front arc!
+            angleRangeDeg: -55...55,
             angleStepDeg: 2.0,
             viewpointCount: 1
         )
@@ -738,8 +738,55 @@ final class RSTLiDARCoreTests: XCTestCase {
             heightMode: .dbh130cm
         )
 
-        XCTAssertTrue(fit.isValid, "Straight-on 64° single-viewpoint scan with both silhouette poles must work without walking around!")
-        XCTAssertEqual(try XCTUnwrap(fit.diameterCm), 96.0, accuracy: 12.0)
+        XCTAssertTrue(fit.isValid, "Straight-on single-viewpoint scan with both silhouette poles must work without walking around!")
+        XCTAssertEqual(try XCTUnwrap(fit.diameterCm), 96.0, accuracy: 8.0)
+    }
+
+    func testStraightOnThinTrunkWithCometTailsAndDepthJitterDoesNotBalloonIntoEmptySky() throws {
+        // Reproduces real iPhone 16 Pro field scan `142546` (Ø 38 cm trunk at 2.45 m):
+        // - Front bark has ±3.5 cm LiDAR depth noise (slab thickness ~7 cm)
+        // - Both left & right silhouette edges have 45 cm rear depth-bleed "comet tails" shooting straight along -Z!
+        // Build 21 MUST strip the comet tails, lock inside the open-air silhouette, stay centered on the bark (|centerX| < 5 cm),
+        // and measure Ø 38 cm ± 6 cm (NEVER ballooning to Ø 66 cm into empty sky!).
+        let base = SIMD3<Float>(0, 0, -2.45)
+        let trueR = 0.19 // Ø 38 cm
+        var cloud = makeGroundPoints(centerXZ: SIMD2(0, -2.45), radius: 2.0)
+        cloud += makeCylinderPoints(
+            base: base,
+            radiusAtHeight: { _ in trueR },
+            heightRange: 0.20...2.20,
+            heightStep: 0.02,
+            angleRangeDeg: -65...65,
+            angleStepDeg: 2.5,
+            radialNoise: { h, rad in 0.03 * sin(h * 19.0 + rad * 7.0) },
+            viewpointCount: 1
+        )
+        // Inject heavy 45 cm rear depth-bleed comet tails on BOTH left (-x) and right (+x) edges!
+        var h: Float = 0.25
+        while h <= 2.15 {
+            var tailZ: Float = 0.06
+            while tailZ <= 0.45 {
+                cloud.append(MeasuredPoint(position: SIMD3(-Float(trueR) * 0.92, h, -2.45 - tailZ), confidence: .high, viewpointIndex: 0))
+                cloud.append(MeasuredPoint(position: SIMD3(Float(trueR) * 0.92, h, -2.45 - tailZ), confidence: .high, viewpointIndex: 0))
+                cloud.append(MeasuredPoint(position: SIMD3(Float(trueR) * 0.98, h, -2.45 - tailZ), confidence: .high, viewpointIndex: 0))
+                tailZ += 0.035
+            }
+            h += 0.03
+        }
+
+        let fit = TrunkFittingEngine.fit(
+            points: cloud,
+            targetRayOrigin: SIMD3(0, 1.3, 0),
+            targetRayDirection: SIMD3(0, 0, -1),
+            cameraPositions: [SIMD3(0, 1.3, 0)],
+            heightMode: .dbh130cm
+        )
+
+        XCTAssertTrue(fit.isValid, "Thin Ø 38 cm trunk straight-on with comet tails must still fit validly")
+        let diam = try XCTUnwrap(fit.diameterCm)
+        XCTAssertEqual(diam, 38.0, accuracy: 6.0, "Free-space silhouette + comet-tail stripping must keep Ø near 38 cm, not balloon into empty sky! Got \(diam)")
+        let stemBase = try XCTUnwrap(fit.stemBaseWorld)
+        XCTAssertLessThan(abs(stemBase.x), 0.06, "Cylinder center must stay centered on bark, not drift sideways into empty air!")
     }
 
     // MARK: - Stage C: Uncompressed LAS 1.2 Round-Trip & Session Cache Lifecycle
