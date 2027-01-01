@@ -575,30 +575,30 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
         var out: [MeasuredPoint] = []
         out.reserveCapacity((width / 2) * (height / 2) / 2)
 
-        // Adaptive hybrid scan:
-        // - Central target corridor (18%..82% x 12%..88%) at high confidence & <= 3.1m: stride 2 (4x denser bark!)
-        // - Periphery / medium confidence: stride 4; distant > 3.1m: stride 8 (saves voxel budget for the trunk)
+        // Uniform dense trunk corridor (12%..88% x 8%..92%, up to 4.5 m):
+        // CRITICAL: Never create a sudden stride cliff at 3.1 m — standing 3.0 m from a Ø 80–130 cm tree
+        // puts its front at 3.0 m and flanks at 3.4–3.8 m! Uniform stride-2 across the whole trunk depth
+        // keeps both flanks equally dense so ROR never amputates a big tree in half.
         for y in Swift.stride(from: 2, to: height - 2, by: 2) {
             let depthRow = depthBase.advanced(by: y * depthRowBytes).assumingMemoryBound(to: Float32.self)
             let confRow = confBase?.advanced(by: y * confRowBytes).assumingMemoryBound(to: UInt8.self)
             let v = (Float(y) + 0.5) / Float(height)
-            let inCenterV = v >= 0.12 && v <= 0.88
+            let inCenterV = v >= 0.08 && v <= 0.92
 
             for x in Swift.stride(from: 2, to: width - 2, by: 2) {
                 let d = depthRow[x]
-                guard d.isFinite, d >= 0.35, d <= 4.0 else { continue }
+                guard d.isFinite, d >= 0.35, d <= 4.8 else { continue }
 
                 let confRaw = confRow?[x] ?? 2
                 guard let conf = DepthConfidence(rawValue: confRaw), conf >= .medium else { continue }
 
                 let u = (Float(x) + 0.5) / Float(width)
-                let inCenterCorridor = inCenterV && u >= 0.18 && u <= 0.82
-                let denseAllowed = inCenterCorridor && conf == .high && d <= 3.1
+                let inCenterCorridor = inCenterV && u >= 0.12 && u <= 0.88
+                let denseAllowed = inCenterCorridor && conf == .high && d <= 4.5
 
                 if !denseAllowed {
-                    // Outside dense stem corridor: keep only stride-4 grid (or stride-8 past 3.1 m)
+                    // Periphery / medium confidence: uniform stride 4 (no 16x cliff!)
                     guard ((x - 2) % 4 == 0) && ((y - 2) % 4 == 0) else { continue }
-                    if d > 3.1 && (((x - 2) % 8 != 0) || ((y - 2) % 8 != 0)) { continue }
                 }
 
                 // 1-pixel and 2-pixel depth-ramp / comet-tail rejection (runs for ALL confidences, including .high!):

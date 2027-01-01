@@ -1231,11 +1231,18 @@ public enum TrunkFittingEngine {
             ? estimateSilhouetteBothPolesRadius(coords: coords, camera2D: targetCam2D, config: config)
             : nil
         let hasStrictSilhouette = silhouetteEstimate?.bothEdgesOpenAir ?? false
+        let hasAnyOpenEdge = silhouetteEstimate?.anyEdgeOpenAir ?? false
         let effectiveMinR = silhouetteEstimate.map {
-            max(config.minRadiusMeters, $0.tangentRadiusMeters * (hasStrictSilhouette ? 0.92 : 0.82))
+            max(config.minRadiusMeters, $0.tangentRadiusMeters * (hasStrictSilhouette ? 0.88 : 0.78))
         } ?? config.minRadiusMeters
-        let effectiveMaxR = silhouetteEstimate.flatMap {
-            hasStrictSilhouette ? min(config.maxRadiusMeters, $0.tangentRadiusMeters * 1.20) : nil
+        let effectiveMaxR = silhouetteEstimate.flatMap { sil -> Double? in
+            if sil.bothEdgesOpenAir {
+                return min(config.maxRadiusMeters, sil.tangentRadiusMeters * 1.18)
+            } else if sil.anyEdgeOpenAir {
+                // One side is clear open air while bushes touch the opposite flank: still cap wild inflation!
+                return min(config.maxRadiusMeters, sil.tangentRadiusMeters * 1.24)
+            }
+            return nil
         } ?? config.maxRadiusMeters
 
         @inline(__always)
@@ -1246,19 +1253,35 @@ public enum TrunkFittingEngine {
             return d
         }
 
-        // Verifies that a candidate cylinder `(c, r)` does not protrude into empty air outside visible bark edges.
+        // Verifies that a candidate cylinder `(c, r)` does not protrude into empty air past any open-air bark edge!
+        // Evaluates LEFT and RIGHT edges independently so bushes touching one flank never unlock sky-protrusion on the other!
         @inline(__always)
         func satisfiesFreeSpaceSilhouette(_ c: SIMD2<Double>, _ r: Double) -> Bool {
-            guard let sil = silhouetteEstimate, sil.bothEdgesOpenAir else { return true }
+            guard let sil = silhouetteEstimate, sil.anyEdgeOpenAir else { return true }
             let dCam = hypot(c.x - targetCam2D.x, c.y - targetCam2D.y)
             guard dCam > r * 1.04 else { return false }
             let phiCenter = atan2(c.y - targetCam2D.y, c.x - targetCam2D.x)
             let phiHalf = asin(min(0.99, r / dCam))
-            let centerShift = abs(wrapAngle(phiCenter - sil.centerAngleWorld))
-            let maxCenterShift = max(0.018, sil.halfAngleRad * 0.28)
-            let maxHalfAngle = sil.halfAngleRad * 1.20 + 0.012
-            let minHalfAngle = sil.halfAngleRad * 0.88 - 0.008
-            return centerShift <= maxCenterShift && phiHalf <= maxHalfAngle && phiHalf >= minHalfAngle
+            let edgeSlack = max(0.015, sil.halfAngleRad * 0.20)
+
+            // Check individual open edges independently against empty sky!
+            if sil.leftEdgeOpenAir {
+                let leftDiff = wrapAngle((phiCenter - phiHalf) - sil.thetaMinWorld)
+                if leftDiff < -edgeSlack { return false }
+            }
+            if sil.rightEdgeOpenAir {
+                let rightDiff = wrapAngle((phiCenter + phiHalf) - sil.thetaMaxWorld)
+                if rightDiff > edgeSlack { return false }
+            }
+
+            if sil.bothEdgesOpenAir {
+                let centerShift = abs(wrapAngle(phiCenter - sil.centerAngleWorld))
+                let maxCenterShift = max(0.016, sil.halfAngleRad * 0.25)
+                let maxHalfAngle = sil.halfAngleRad * 1.18 + 0.010
+                let minHalfAngle = sil.halfAngleRad * 0.88 - 0.008
+                return centerShift <= maxCenterShift && phiHalf <= maxHalfAngle && phiHalf >= minHalfAngle
+            }
+            return true
         }
 
         // Gate A (Pre-RANSAC Flat-Wall Gate): if the slice points themselves are strongly planar/linear,
@@ -1298,11 +1321,11 @@ public enum TrunkFittingEngine {
         let iterations = min(380, max(160, rn * 2))
 
         // Seed exact optical silhouette cylinder hypothesis (plus small radius perturbations) BEFORE random triplets
-        // so straight-on scans of Ø 30–60 cm trees with LiDAR depth-slab thickness always evaluate the dead-center fit!
-        if let sil = silhouetteEstimate, sil.bothEdgesOpenAir {
+        // so straight-on scans of Ø 30–100 cm trees always evaluate the dead-center optical silhouette fit!
+        if let sil = silhouetteEstimate, hasAnyOpenEdge {
             let dirX = cos(sil.centerAngleWorld)
             let dirY = sin(sil.centerAngleWorld)
-            for scale in [0.92, 1.0, 1.08] {
+            for scale in [0.98, 1.04, 1.10] {
                 let rSeed = sil.tangentRadiusMeters * scale
                 guard rSeed >= effectiveMinR && rSeed <= effectiveMaxR else { continue }
                 let cSeed = SIMD2<Double>(
@@ -1754,9 +1777,10 @@ public enum TrunkFittingEngine {
 
         let sortedDens = densities.sorted()
         let median = sortedDens[sortedDens.count / 2]
-        // Only strip clearly sparse noise (< 30% of median bark density); never starve thin synthetic clouds
+        // Strip sparse bushes, twigs, and floating edge pixels (< 28% of median bark density);
+        // with uniform stride-2 capture up to 4.5 m, real curved trunk flanks stay well above this floor!
         guard median >= 10 else { return slicePts }
-        let threshold = max(4, Int(Double(median) * 0.30))
+        let threshold = max(4, Int(Double(median) * 0.28))
 
         var filtered: [(uv: SIMD2<Double>, vp: UInt16)] = []
         filtered.reserveCapacity(slicePts.count)
@@ -1768,10 +1792,15 @@ public enum TrunkFittingEngine {
 
     private struct SilhouetteEstimate {
         let centerAngleWorld: Double
+        let thetaMinWorld: Double
+        let thetaMaxWorld: Double
         let halfAngleRad: Double
         let frontDistMeters: Double
         let tangentRadiusMeters: Double
-        let bothEdgesOpenAir: Bool
+        let leftEdgeOpenAir: Bool
+        let rightEdgeOpenAir: Bool
+        var bothEdgesOpenAir: Bool { leftEdgeOpenAir && rightEdgeOpenAir }
+        var anyEdgeOpenAir: Bool { leftEdgeOpenAir || rightEdgeOpenAir }
     }
 
     /// Computes an exact tangent-ray optical silhouette estimate `R = d_front * sin(α) / (1 - sin(α))`
@@ -1817,7 +1846,9 @@ public enum TrunkFittingEngine {
         let trunkDepthBand = relPolar.filter { $0.dist <= dFront + 0.90 }
         guard trunkDepthBand.count >= 25 else { return nil }
 
-        // Keep only the largest contiguous angular cluster (bin = 1.5°) so an adjacent bush separated by air doesn't widen α!
+        // Keep only the largest contiguous, dense angular cluster (bin = 1.5°):
+        // On dense real LiDAR slices (peak >= 25 pts/bin), ignore sparse bush fringe bins (< 18% of peak)
+        // and split on sharp front-surface depth cliffs (> 0.35 m) so adjacent bushes don't widen the trunk silhouette!
         let binDeg = 1.5
         let binRad = binDeg * .pi / 180.0
         var angBins: [Int: [(relAng: Double, dist: Double)]] = [:]
@@ -1825,13 +1856,25 @@ public enum TrunkFittingEngine {
             let b = Int(floor(p.relAng / binRad))
             angBins[b, default: []].append(p)
         }
-        let occupiedBins = angBins.keys.sorted()
-        guard !occupiedBins.isEmpty else { return nil }
+        let peakBinCount = angBins.values.map(\.count).max() ?? 0
+        let minBinCount = (coords.count >= 400 && peakBinCount >= 40) ? max(4, Int(Double(peakBinCount) * 0.18)) : 1
+        var binLeadDist: [Int: Double] = [:]
+        var denseBins: [Int] = []
+        for (b, pts) in angBins where pts.count >= minBinCount {
+            let ds = pts.map(\.dist).sorted()
+            binLeadDist[b] = ds[ds.count / 5] // leading front bark depth (safe on 360° & steep flanks!)
+            denseBins.append(b)
+        }
+        denseBins.sort()
+        guard !denseBins.isEmpty else { return nil }
 
         var clusters: [[Int]] = []
-        var cur: [Int] = [occupiedBins[0]]
-        for b in occupiedBins.dropFirst() {
-            if b - cur.last! <= 2 { // allow tiny 1.5–3° bark fissure gap
+        var cur: [Int] = [denseBins[0]]
+        for b in denseBins.dropFirst() {
+            let prevB = cur.last!
+            let angGap = b - prevB
+            let depthStep = abs((binLeadDist[b] ?? 0) - (binLeadDist[prevB] ?? 0))
+            if angGap <= 2 && depthStep <= 0.35 {
                 cur.append(b)
             } else {
                 clusters.append(cur)
@@ -1875,8 +1918,9 @@ public enum TrunkFittingEngine {
         let rSil = (mainFrontDist * sinA) / (1.0 - sinA)
         guard rSil >= config.minRadiusMeters && rSil <= config.maxRadiusMeters else { return nil }
 
-        // Check whether BOTH outer 1°..5° flanks outside `[thetaMin, thetaMax]` are clear open air
-        // (no foreground obstacle within `mainFrontDist + 0.55 m`), proving both silhouette poles are unoccluded!
+        // Check whether LEFT and/or RIGHT outer 1°..5° flanks outside `[thetaMin, thetaMax]` are clear open air
+        // (no foreground obstacle within `mainFrontDist + 0.55 m`). Evaluated INDEPENDENTLY so bushes touching
+        // one flank never allow the cylinder to blow up into empty sky on the opposite open flank!
         let deg1 = 1.0 * .pi / 180.0
         let deg5 = 5.0 * .pi / 180.0
         let fgCut = mainFrontDist + 0.55
@@ -1889,14 +1933,18 @@ public enum TrunkFittingEngine {
                 rightBlockers += 1
             }
         }
-        let bothOpen = leftBlockers <= 2 && rightBlockers <= 2
+        let leftOpen = leftBlockers <= 2
+        let rightOpen = rightBlockers <= 2
 
         return SilhouetteEstimate(
             centerAngleWorld: meanAngle + (thetaMin + thetaMax) * 0.5,
+            thetaMinWorld: meanAngle + thetaMin,
+            thetaMaxWorld: meanAngle + thetaMax,
             halfAngleRad: alpha,
             frontDistMeters: mainFrontDist,
             tangentRadiusMeters: rSil,
-            bothEdgesOpenAir: bothOpen
+            leftEdgeOpenAir: leftOpen,
+            rightEdgeOpenAir: rightOpen
         )
     }
 
