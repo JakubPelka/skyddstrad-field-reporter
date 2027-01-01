@@ -75,30 +75,43 @@ struct GuidedTreeVoiceSheet: View {
                 .padding(16)
                 .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18))
 
-                // Live summary of captured mandatory tree fields
+                // Live summary of captured mandatory tree fields (tap any row to jump back & edit!)
                 VStack(alignment: .leading, spacing: 6) {
-                    summaryRow("Artnamn", value: session.draft.species.isEmpty ? "—" : session.draft.species, active: session.currentStep == .species)
-                    summaryRow("Stamomkrets", value: session.draft.stemCircumferenceCm.map { "\($0) cm" } ?? "—", active: session.currentStep == .circumference)
-                    summaryRow("Trädstatus", value: session.draft.treeStatus, active: session.currentStep == .treeStatus)
+                    summaryRow("Artnamn", value: session.draft.species.isEmpty ? "—" : session.draft.species, step: .species)
+                    summaryRow("Stamomkrets", value: session.draft.stemCircumferenceCm.map { "\($0) cm" } ?? "—", step: .circumference)
+                    summaryRow("Trädstatus", value: session.draft.treeStatus, step: .treeStatus)
                     if session.draft.treeStatus == "Levande" {
-                        summaryRow("Vitalitet", value: session.draft.vitalityPercent.map { "\($0) %" } ?? "—", active: session.currentStep == .vitality)
+                        summaryRow("Vitalitet", value: session.draft.vitalityPercent.map { "\($0) %" } ?? "—", step: .vitality)
                     }
-                    summaryRow("Hålstadium", value: session.draft.hollowStage, active: session.currentStep == .hollowStage)
-                    summaryRow("Åtgärdsbehov", value: session.draft.managementNeed, active: session.currentStep == .managementNeed)
+                    if session.draft.treeStatus != "Träd saknas" {
+                        summaryRow("Hålstadium", value: session.draft.hollowStage, step: .hollowStage)
+                        summaryRow("Åtgärdsbehov", value: session.draft.managementNeed, step: .managementNeed)
+                    }
                     if !session.draft.publicComment.isEmpty {
-                        summaryRow("Kommentar", value: session.draft.publicComment, active: session.currentStep == .comment)
+                        summaryRow("Kommentar", value: session.draft.publicComment, step: .comment)
                     }
                 }
                 .padding(12)
                 .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
 
                 // Voice command hints + big fallback buttons
-                Text("Röstkommandon: ”Hoppa över” · ”Nästa träd” · ”Upprepa” · ”Avsluta”")
+                Text("Röstkommandon: ”Tillbaka” · ”Hoppa över” · ”Nästa träd” · ”Upprepa” · ”Avsluta” (eller tryck på ett fält ovan)")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
 
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
+                    Button {
+                        session.manualPreviousStep()
+                    } label: {
+                        Label("Tillbaka", systemImage: "backward.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(session.currentStep == .species)
+
                     Button {
                         session.manualSkipStep()
                     } label: {
@@ -108,17 +121,17 @@ struct GuidedTreeVoiceSheet: View {
                             .padding(.vertical, 6)
                     }
                     .buttonStyle(.bordered)
-
-                    Button {
-                        session.manualNextTree()
-                    } label: {
-                        Label("Nästa träd", systemImage: "tree.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 6)
-                    }
-                    .buttonStyle(.borderedProminent)
                 }
+
+                Button {
+                    session.manualNextTree()
+                } label: {
+                    Label("Spara & nästa träd", systemImage: "tree.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                }
+                .buttonStyle(.borderedProminent)
 
                 Spacer(minLength: 0)
             }
@@ -178,15 +191,26 @@ struct GuidedTreeVoiceSheet: View {
         }
     }
 
-    private func summaryRow(_ label: String, value: String, active: Bool) -> some View {
-        HStack {
-            Text(label)
-                .font(.caption.weight(active ? .bold : .regular))
-                .foregroundStyle(active ? Color.accentColor : .secondary)
-            Spacer()
-            Text(value)
-                .font(.caption.weight(.semibold))
-                .lineLimit(1)
+    private func summaryRow(_ label: String, value: String, step: GuidedTreeVoiceSession.Step) -> some View {
+        let active = session.currentStep == step
+        return Button {
+            session.jumpToStep(step)
+        } label: {
+            HStack {
+                Text(label)
+                    .font(.caption.weight(active ? .bold : .regular))
+                    .foregroundStyle(active ? Color.accentColor : .secondary)
+                Spacer()
+                Text(value)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Image(systemName: "arrow.uturn.backward")
+                    .font(.system(size: 9))
+                    .foregroundStyle(.tertiary)
+            }
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
     }
 }

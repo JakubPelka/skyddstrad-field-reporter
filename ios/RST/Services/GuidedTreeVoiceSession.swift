@@ -154,6 +154,26 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
         Task { await advanceFromCurrentStep(skipped: true) }
     }
 
+    func manualPreviousStep() {
+        stopListeningOnly()
+        if synthesizer.isSpeaking {
+            synthesizer.stopSpeaking(at: .immediate)
+            resumeSpeechWaiter()
+        }
+        Task { await goBackToPreviousStep() }
+    }
+
+    func jumpToStep(_ step: Step) {
+        stopListeningOnly()
+        if synthesizer.isSpeaking {
+            synthesizer.stopSpeaking(at: .immediate)
+            resumeSpeechWaiter()
+        }
+        currentStep = step
+        lastFeedback = isPolish ? "Poprawiam: \(step.title)" : "Ändrar: \(step.title)"
+        Task { await askCurrentStep(prefix: isPolish ? "Popraw: \(step.title)." : "Ändra \(step.title.lowercased()).") }
+    }
+
     func manualNextTree() {
         stopListeningOnly()
         if synthesizer.isSpeaking {
@@ -217,28 +237,65 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
         await askCurrentStep()
     }
 
-    private func askCurrentStep() async {
+    private func askCurrentStep(prefix: String? = nil) async {
         guard isActive else { return }
         liveTranscript = ""
         let question = currentStep.prompt(isPolish: isPolish)
-        await speak(question)
+        let spoken = if let prefix, !prefix.isEmpty {
+            "\(prefix) \(question)"
+        } else {
+            question
+        }
+        await speak(spoken)
         guard isActive else { return }
         startListeningForCurrentStep()
     }
 
-    private func advanceFromCurrentStep(skipped: Bool) async {
+    private func goBackToPreviousStep() async {
         guard isActive else { return }
+        let target: Step
+        switch currentStep {
+        case .species:
+            target = .species
+        case .circumference:
+            target = .species
+        case .treeStatus:
+            target = .circumference
+        case .vitality:
+            target = .treeStatus
+        case .hollowStage:
+            target = draft.treeStatus == "Levande" ? .vitality : .treeStatus
+        case .managementNeed:
+            target = .hollowStage
+        case .comment:
+            target = draft.treeStatus == "Träd saknas" ? .treeStatus : .managementNeed
+        case .readyForNext:
+            target = .comment
+        }
+
+        currentStep = target
+        lastFeedback = isPolish ? "Cofnięto do: \(target.title)" : "Tillbaka till: \(target.title)"
+        let backPrefix = isPolish ? "Cofam." : "Tillbaka."
+        await askCurrentStep(prefix: backPrefix)
+    }
+
+    private func advanceFromCurrentStep(skipped: Bool, spokenEcho: String? = nil) async {
+        guard isActive else { return }
+        let prefix: String?
         if skipped {
             lastFeedback = isPolish ? "Pominięto: \(currentStep.title)" : "Hoppade över: \(currentStep.title)"
+            prefix = isPolish ? "Pominięto." : "Hoppar över."
+        } else {
+            prefix = spokenEcho
         }
 
         switch currentStep {
         case .species:
             currentStep = .circumference
-            await askCurrentStep()
+            await askCurrentStep(prefix: prefix)
         case .circumference:
             currentStep = .treeStatus
-            await askCurrentStep()
+            await askCurrentStep(prefix: prefix)
         case .treeStatus:
             // Issue #7: if "Träd saknas", skip vitality, hollowStage and managementNeed completely!
             if draft.treeStatus == "Träd saknas" {
@@ -253,16 +310,16 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
                 draft.vitalityPercent = nil
                 currentStep = .hollowStage
             }
-            await askCurrentStep()
+            await askCurrentStep(prefix: prefix)
         case .vitality:
             currentStep = .hollowStage
-            await askCurrentStep()
+            await askCurrentStep(prefix: prefix)
         case .hollowStage:
             currentStep = .managementNeed
-            await askCurrentStep()
+            await askCurrentStep(prefix: prefix)
         case .managementNeed:
             currentStep = .comment
-            await askCurrentStep()
+            await askCurrentStep(prefix: prefix)
         case .comment:
             await saveCurrentTreeAndPromptNext()
         case .readyForNext:
@@ -360,6 +417,11 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
             return
         }
 
+        if matchesAny(lower, ["tillbaka", "föregående", "foregaende", "ändra", "andra", "backa", "fel", "cofnij", "wstecz", "poprzednie", "poprzedni", "popraw", "back", "previous"]) {
+            await goBackToPreviousStep()
+            return
+        }
+
         if matchesAny(lower, ["hoppa över", "hoppa over", "skippa", "pomiń", "przeskocz", "skip"]) {
             await advanceFromCurrentStep(skipped: true)
             return
@@ -384,11 +446,11 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
                     draft.stemCircumferenceCm = c
                 }
                 lastFeedback = "Art: \(draft.species)"
-                if draft.stemCircumferenceCm != nil {
+                if let c = draft.stemCircumferenceCm, temp.stemCircumferenceCm != nil {
                     currentStep = .treeStatus
-                    await askCurrentStep()
+                    await askCurrentStep(prefix: "\(draft.species), \(c) centimeter.")
                 } else {
-                    await advanceFromCurrentStep(skipped: false)
+                    await advanceFromCurrentStep(skipped: false, spokenEcho: "\(draft.species).")
                 }
             } else {
                 // Keep spoken name as custom species if clearly not noise, or re-ask once
@@ -401,7 +463,7 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
             if let cm = Self.parseNumber(from: lower), cm >= 10, cm <= 1500 {
                 draft.stemCircumferenceCm = cm
                 lastFeedback = "Stamomkrets: \(cm) cm"
-                await advanceFromCurrentStep(skipped: false)
+                await advanceFromCurrentStep(skipped: false, spokenEcho: "\(cm) centimeter.")
             } else {
                 await speak(isPolish ? "Podaj liczbę w centymetrach lub powiedz pomiń." : "Säg omkrets i centimeter, eller hoppa över.")
                 guard isActive else { return }
@@ -424,13 +486,13 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
                 return
             }
             lastFeedback = "Status: \(draft.treeStatus)"
-            await advanceFromCurrentStep(skipped: false)
+            await advanceFromCurrentStep(skipped: false, spokenEcho: "\(draft.treeStatus).")
 
         case .vitality:
             if let pct = Self.parseNumber(from: lower), pct >= 0, pct <= 100 {
                 draft.vitalityPercent = pct
                 lastFeedback = "Vitalitet: \(pct)%"
-                await advanceFromCurrentStep(skipped: false)
+                await advanceFromCurrentStep(skipped: false, spokenEcho: "\(pct) procent.")
             } else {
                 await speak(isPolish ? "Podaj procent od 0 do 100 lub powiedz pomiń." : "Säg en siffra mellan 0 och 100, eller hoppa över.")
                 guard isActive else { return }
@@ -441,7 +503,7 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
             if let stage = Self.parseHollowStage(from: lower) {
                 draft.hollowStage = stage
                 lastFeedback = "Hålstadium: \(stage)"
-                await advanceFromCurrentStep(skipped: false)
+                await advanceFromCurrentStep(skipped: false, spokenEcho: "\(stage).")
             } else {
                 await speak(isPolish ? "Powiedz brak dziupli, poniżej 10, 10 do 19, 20 do 29 lub powyżej 30." : "Säg inga hål, under 10, 10 till 19, 20 till 29 eller över 30.")
                 guard isActive else { return }
@@ -452,7 +514,7 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
             if let need = Self.parseManagementNeed(from: lower) {
                 draft.managementNeed = need
                 lastFeedback = "Åtgärdsbehov: \(need)"
-                await advanceFromCurrentStep(skipped: false)
+                await advanceFromCurrentStep(skipped: false, spokenEcho: "\(need).")
             } else {
                 await speak(isPolish ? "Powiedz pilne, wkrótce, przyszłe albo brak." : "Säg akut, snart, framtida eller inget.")
                 guard isActive else { return }
@@ -617,7 +679,7 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
     }
 
     private func contextualHints(for step: Step) -> [String] {
-        let globals = ["hoppa över", "nästa träd", "avsluta", "upprepa", "pomiń", "następne drzewo", "zakończ"]
+        let globals = ["tillbaka", "föregående", "ändra", "hoppa över", "nästa träd", "avsluta", "upprepa", "cofnij", "wstecz", "poprzednie", "pomiń", "następne drzewo", "zakończ"]
         switch step {
         case .species:
             return globals + ["Skogsek", "Ask", "Skogslind", "Skogslönn", "Bok", "Tall", "Gran", "Skogsalm", "Klibbal", "Asp", "Sälg", "Oxel", "Vårtbjörk", "Avenbok", "Hästkastanj", "Rönn", "dąb", "jesion", "lipa", "klon", "buk", "sosna", "świerk"]
