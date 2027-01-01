@@ -85,7 +85,6 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
     private weak var model: RSTViewModel?
     private let synthesizer = AVSpeechSynthesizer()
     private let audioEngine = AVAudioEngine()
-    private var isVoiceProcessingConfigured = false
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
     private var speechContinuation: CheckedContinuation<Void, Never>?
@@ -93,9 +92,36 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
     private var noSpeechTimer: Task<Void, Never>?
     private var gpsPrewarmTask: Task<Void, Never>?
     private var isSpeakingPrompt: Bool = false
+    private var activeUtteranceID: ObjectIdentifier?
     private var activePromptSpokenLower: String = ""
     private var promptStartedAt: Date = .distantPast
     private var isHandlingUtterance: Bool = false
+
+    private static var debugLogURL: URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return appSupport
+            .appendingPathComponent("RST", isDirectory: true)
+            .appendingPathComponent("voice_debug.log")
+    }
+
+    private func vLog(_ message: String) {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "HH:mm:ss.SSS"
+        let line = "[\(fmt.string(from: Date()))] [step=\(currentStep.title)] \(message)\n"
+        let url = Self.debugLogURL
+        let dir = url.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if let existing = try? String(contentsOf: url, encoding: .utf8) {
+            var lines = existing.components(separatedBy: "\n")
+            if lines.count > 250 { lines = Array(lines.suffix(200)) }
+            lines.append(line.trimmingCharacters(in: .newlines))
+            try? (lines.joined(separator: "\n") + "\n").write(to: url, atomically: true, encoding: .utf8)
+        } else {
+            try? line.write(to: url, atomically: true, encoding: .utf8)
+        }
+    }
 
     private var isPolish: Bool {
         model?.isPolish ?? false
@@ -516,7 +542,7 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
             }
 
         case .comment:
-            let declines = ["nej", "nej tack", "inget", "ingen", "ingen kommentar", "nie", "brak", "nic", "no", "none"]
+            let declines = ["nej", "nej tack", "tack", "tack nej", "nä", "na", "inget", "ingen", "ingen kommentar", "nie", "brak", "nic", "no", "none", "nope"]
             let cleaned = lower.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
             if !declines.contains(cleaned) {
                 draft.publicComment = trimmed
@@ -534,21 +560,23 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
         }
     }
 
-    // MARK: - Simultaneous TTS + Barge-In Listening Engine (Hardware AEC + Software Echo Guard)
+    // MARK: - Simultaneous TTS + Barge-In Listening Engine (Duplex AudioSession + Software Echo Guard)
 
-    /// Configures full-duplex voice-chat audio session with hardware Acoustic Echo Cancellation (AEC)
-    /// so the microphone can stay open WHILE `AVSpeechSynthesizer` speaks without transcribing its own prompt.
+    /// Configures full-duplex voice-chat audio session (without VoiceProcessingIO on AVAudioEngine,
+    /// which can stall engine restarts on iOS) so TTS and SpeechRecognizer coexist cleanly.
     private func configureDuplexVoiceSession() throws {
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(
             .playAndRecord,
             mode: .voiceChat,
-            options: [.defaultToSpeaker, .allowBluetoothHFP, .duckOthers]
+            options: [.defaultToSpeaker, .allowBluetoothHFP]
         )
         try session.setActive(true)
-        if !isVoiceProcessingConfigured {
-            try? audioEngine.inputNode.setVoiceProcessingEnabled(true)
-            isVoiceProcessingConfigured = true
+        let hasExternalOutput = session.currentRoute.outputs.contains {
+            $0.portType != .builtInReceiver && $0.portType != .builtInSpeaker
+        }
+        if !hasExternalOutput {
+            try? session.overrideOutputAudioPort(.speaker)
         }
     }
 
@@ -557,6 +585,7 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
         stopListeningOnly()
         isSpeakingPrompt = true
         phase = .speaking(text)
+        vLog("speak(blocking): \(text)")
 
         try? configureDuplexVoiceSession()
 
@@ -565,6 +594,7 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
             ?? AVSpeechSynthesisVoice(language: "sv-SE")
         utterance.rate = 0.52
         utterance.volume = 1.0
+        activeUtteranceID = ObjectIdentifier(utterance)
 
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             speechContinuation = continuation
@@ -579,7 +609,9 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
     /// TTS stops immediately and captures their answer without forcing them to listen to all options.
     private func speakWithBargeInListening(_ text: String) {
         guard isActive else { return }
+        vLog("speakWithBargeIn: \(text)")
         stopListeningOnly()
+        activeUtteranceID = nil
         if synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
         }
@@ -595,6 +627,7 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
         do {
             try configureDuplexVoiceSession()
         } catch {
+            vLog("ERROR configureDuplexVoiceSession: \(error.localizedDescription)")
             lastFeedback = "Mikrofonfel: \(error.localizedDescription)"
             return
         }
@@ -607,11 +640,16 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
             ?? AVSpeechSynthesisVoice(language: "sv-SE")
         utterance.rate = 0.52
         utterance.volume = 1.0
+        activeUtteranceID = ObjectIdentifier(utterance)
         synthesizer.speak(utterance)
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        let uid = ObjectIdentifier(utterance)
         Task { @MainActor in
+            guard self.activeUtteranceID == uid else { return }
+            self.activeUtteranceID = nil
+            self.vLog("TTS didFinish")
             self.resumeSpeechWaiter()
             if self.isSpeakingPrompt {
                 self.isSpeakingPrompt = false
@@ -624,7 +662,14 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+        let uid = ObjectIdentifier(utterance)
         Task { @MainActor in
+            guard self.activeUtteranceID == uid else {
+                self.vLog("TTS didCancel (stale utterance ignored)")
+                return
+            }
+            self.activeUtteranceID = nil
+            self.vLog("TTS didCancel (active)")
             self.isSpeakingPrompt = false
             self.resumeSpeechWaiter()
         }
@@ -642,6 +687,7 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
         noSpeechTimer = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(11.0))
             guard let self, self.isActive, !self.isHandlingUtterance, self.liveTranscript.isEmpty else { return }
+            self.vLog("noSpeechTimeout -> re-asking")
             self.stopListeningOnly()
             await self.askCurrentStep()
         }
@@ -654,6 +700,7 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
         do {
             try configureDuplexVoiceSession()
         } catch {
+            vLog("ERROR session in startListening: \(error.localizedDescription)")
             lastFeedback = "Mikrofonfel: \(error.localizedDescription)"
             return
         }
@@ -661,6 +708,7 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
         let recognizer = SFSpeechRecognizer(locale: Locale(identifier: localeIdentifier))
             ?? SFSpeechRecognizer(locale: Locale(identifier: "sv-SE"))
         guard let recognizer, recognizer.isAvailable else {
+            vLog("ERROR recognizer unavailable")
             lastFeedback = "Taligenkänning inte tillgänglig."
             return
         }
@@ -670,9 +718,11 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
         request.contextualStrings = contextualHints(for: currentStep)
         recognitionRequest = request
 
+        audioEngine.reset()
         let inputNode = audioEngine.inputNode
         let format = inputNode.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else {
+            vLog("ERROR invalid audio format sr=\(format.sampleRate) ch=\(format.channelCount)")
             lastFeedback = "Mikrofonens ljudformat ej redo."
             stopListeningOnly()
             return
@@ -682,12 +732,14 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
         audioEngine.prepare()
         do {
             try audioEngine.start()
+            vLog("audioEngine started (allowWhileSpeaking=\(allowWhileSpeaking), sr=\(Int(format.sampleRate)))")
             if !allowWhileSpeaking {
                 phase = .listening
                 scheduleNoSpeechTimeout()
             }
         } catch {
-            lastFeedback = "Kunde inte starta ljudmotor."
+            vLog("ERROR audioEngine.start: \(error.localizedDescription)")
+            lastFeedback = "Kunde inte starta ljudmotor: \(error.localizedDescription)"
             stopListeningOnly()
             return
         }
@@ -701,18 +753,26 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
                 if let text {
                     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !trimmed.isEmpty {
-                        // Software self-echo guard while TTS is actively speaking:
-                        // Ignore brief startup click (< 0.28s) or leaked prompt phrases (2+ words from the question stem),
-                        // while letting genuine short user answers ("Levande", "Inga hål", "350", "Tillbaka") barge in instantly!
                         if self.isSpeakingPrompt {
-                            if Date().timeIntervalSince(self.promptStartedAt) < 0.28 { return }
-                            if self.looksLikePromptEcho(trimmed) { return }
+                            let elapsed = Date().timeIntervalSince(self.promptStartedAt)
+                            if elapsed < 0.35 {
+                                self.vLog("ignored early speech (\(String(format: "%.2f", elapsed))s): '\(trimmed)'")
+                                return
+                            }
+                            if self.looksLikePromptEcho(trimmed) {
+                                self.vLog("ignored prompt echo: '\(trimmed)'")
+                                return
+                            }
                             // Genuine user barge-in detected -> silence TTS immediately!
+                            self.vLog("BARGE-IN accepted: '\(trimmed)'")
                             self.isSpeakingPrompt = false
+                            self.activeUtteranceID = nil
                             if self.synthesizer.isSpeaking {
                                 self.synthesizer.stopSpeaking(at: .immediate)
                             }
                             self.phase = .listening
+                        } else {
+                            self.vLog("transcript (final=\(isFinal)): '\(trimmed)'")
                         }
 
                         self.liveTranscript = trimmed
@@ -722,6 +782,7 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
                             try? await Task.sleep(for: .seconds(1.65))
                             guard let self, self.isActive, !self.isHandlingUtterance else { return }
                             let captured = self.liveTranscript
+                            self.vLog("silence commit: '\(captured)'")
                             self.isHandlingUtterance = true
                             self.stopListeningOnly()
                             await self.handleUtterance(captured)
@@ -729,12 +790,13 @@ final class GuidedTreeVoiceSession: NSObject, ObservableObject, AVSpeechSynthesi
                     }
                     if isFinal && !self.liveTranscript.isEmpty {
                         let captured = self.liveTranscript
+                        self.vLog("isFinal commit: '\(captured)'")
                         self.isHandlingUtterance = true
                         self.stopListeningOnly()
                         await self.handleUtterance(captured)
                     }
-                } else if error != nil {
-                    // Ignore transient cancellation errors triggered when we stop listening cleanly
+                } else if let error {
+                    self.vLog("recognition error (speaking=\(self.isSpeakingPrompt)): \(error.localizedDescription)")
                     guard !self.isSpeakingPrompt else { return }
                     let captured = self.liveTranscript
                     self.stopListeningOnly()

@@ -325,24 +325,43 @@ final class TreeVoiceHelper: ObservableObject {
         let lower = text.lowercased()
         draft.rawVoiceTranscript = text
 
-        // 1. Species (exact Swedish taxon list match first, then Polish aliases)
+        // 1. Species (whole-word Swedish taxon match first so short words like "En" never match "-en" endings like "eken"/"linden"!)
         let sortedTaxa = taxa.sorted { $0.artnamn.count > $1.artnamn.count }
-        if let matched = sortedTaxa.first(where: { lower.contains($0.artnamn.lowercased()) }) {
+        func containsWholeWord(_ haystack: String, _ needle: String) -> Bool {
+            let escaped = NSRegularExpression.escapedPattern(for: needle)
+            return haystack.range(of: #"(?<!\p{L})"# + escaped + #"(?!\p{L})"#, options: .regularExpression) != nil
+        }
+
+        let svShortAndDefiniteAliases: [(String, String)] = [
+            ("skogsek", "Skogsek"), ("eken", "Skogsek"), ("ek", "Skogsek"),
+            ("skogslind", "Skogslind"), ("linden", "Skogslind"), ("lind", "Skogslind"),
+            ("skogslönn", "Skogslönn"), ("lönnen", "Skogslönn"), ("lönn", "Skogslönn"),
+            ("skogsalm", "Skogsalm"), ("almen", "Skogsalm"), ("alm", "Skogsalm"),
+            ("vårtbjörk", "Vårtbjörk"), ("björken", "Vårtbjörk"), ("björk", "Vårtbjörk"),
+            ("boken", "Bok"), ("asken", "Ask"), ("tallen", "Tall"), ("granen", "Gran"),
+            ("aspen", "Asp"), ("klibbal", "Klibbal"), ("alen", "Klibbal"),
+            ("sälgen", "Sälg"), ("rönnen", "Rönn"), ("oxeln", "Oxel"),
+            ("avenboken", "Avenbok"), ("hästkastanjen", "Hästkastanj"),
+            ("enbuske", "En")
+        ]
+
+        if let matched = sortedTaxa.first(where: { $0.artnamn.count >= 3 && containsWholeWord(lower, $0.artnamn.lowercased()) }) {
             draft.species = matched.artnamn
             draft.scientificName = matched.scientificName
-        } else if let shortSv = [
-            ("ek", "Skogsek"), ("lind", "Skogslind"), ("lönn", "Skogslönn"),
-            ("alm", "Skogsalm"), ("björk", "Vårtbjörk")
-        ].first(where: { lower.range(of: #"\b"# + $0.0 + #"\b"#, options: .regularExpression) != nil }) {
+        } else if let shortSv = svShortAndDefiniteAliases.first(where: { containsWholeWord(lower, $0.0) }) {
             if let t = taxa.first(where: { $0.artnamn.caseInsensitiveCompare(shortSv.1) == .orderedSame }) {
                 draft.species = t.artnamn
                 draft.scientificName = t.scientificName
             }
-        } else if let pl = polishToSwedishTree.first(where: { lower.contains($0.0) }) {
+        } else if let pl = polishToSwedishTree.first(where: { containsWholeWord(lower, $0.0) }) {
             if let t = taxa.first(where: { $0.artnamn.caseInsensitiveCompare(pl.1) == .orderedSame }) {
                 draft.species = t.artnamn
                 draft.scientificName = t.scientificName
             }
+        } else if let shortExact = sortedTaxa.first(where: { $0.artnamn.count < 3 && lower.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters)) == $0.artnamn.lowercased() }) {
+            // Only match 2-letter taxa like "En" or "Al" if spoken standalone (never as Swedish article "en ...")
+            draft.species = shortExact.artnamn
+            draft.scientificName = shortExact.scientificName
         }
 
         // 2. Stem circumference (cm): e.g. "omkrets 350", "350 cm", "obwód 340", or standalone 3-digit number 100..999
