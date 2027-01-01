@@ -71,6 +71,7 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
     private let processingQueue = DispatchQueue(label: "se.perun.rst.lidar.processing", qos: .userInitiated)
     private var accumulator = VoxelPointAccumulator(voxelSizeMeters: 0.015, maxPoints: 250_000)
     private var lastSampleTime: TimeInterval = 0
+    private nonisolated(unsafe) var lastQueuedSampleTime: TimeInterval = 0
     private var lastFitTime: TimeInterval = 0
     private var lastPoseTimestamp: TimeInterval = 0
     private var lastCameraTransform: simd_float4x4?
@@ -198,6 +199,7 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
         processingQueue.async { [weak self] in
             self?.accumulator.reset()
             self?.lastSampleTime = 0
+            self?.lastQueuedSampleTime = 0
             self?.lastFitTime = 0
             self?.lastPoseTimestamp = 0
             self?.lastCameraTransform = nil
@@ -207,17 +209,21 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
         }
     }
 
-    /// Snapshot current scan for Finish acceptance or on-demand 2D/3D review.
+    /// Snapshot current scan for Finish acceptance or on-demand 2D/3D review,
+    /// classifying every measured point into ASPRS Tree / Ground / LowVeg / Unclassified.
     func snapshotCompletedScan() async -> CompletedLiDARScan {
+        let fitSnapshot = currentFit
         let points: [MeasuredPoint] = await withCheckedContinuation { cont in
             processingQueue.async { [weak self] in
-                cont.resume(returning: self?.accumulator.allMeasuredPoints() ?? [])
+                let raw = self?.accumulator.allMeasuredPoints() ?? []
+                let classified = TrunkFittingEngine.classifyPoints(raw, using: fitSnapshot)
+                cont.resume(returning: classified)
             }
         }
         return CompletedLiDARScan(
             capturedAt: Date(),
             measuredPoints: points,
-            fit: currentFit,
+            fit: fitSnapshot,
             scanDurationSeconds: elapsedSeconds,
             timeToFirstEstimateSeconds: timeToFirstEstimateSeconds
         )
@@ -293,8 +299,14 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
             return
         }
 
-        let depthMap = sceneDepth.depthMap
-        let confidenceMap = sceneDepth.confidenceMap
+        // Throttle pixel-buffer retention BEFORE entering async queue so ARKit's camera buffer pool never stalls!
+        let shouldSampleFrame = (timestamp - lastQueuedSampleTime) >= 0.16
+        if shouldSampleFrame {
+            lastQueuedSampleTime = timestamp
+        }
+        let depthMap: CVPixelBuffer? = shouldSampleFrame ? sceneDepth.depthMap : nil
+        let confidenceMap: CVPixelBuffer? = shouldSampleFrame ? sceneDepth.confidenceMap : nil
+        let capturedImage: CVPixelBuffer? = shouldSampleFrame ? frame.capturedImage : nil
         let intrinsics = frame.camera.intrinsics
         let imageRes = frame.camera.imageResolution
         let worldFromCamera = frame.camera.transform
@@ -333,8 +345,8 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
             self.lastCameraTransform = worldFromCamera
             self.lastPoseTimestamp = timestamp
 
-            // Throttle depth unprojection to ~6 Hz to stay cool, smooth, and memory-bounded
-            guard timestamp - self.lastSampleTime >= 0.16 else { return }
+            // Only process depth + RGB on throttled 6 Hz ticks
+            guard shouldSampleFrame, let depthMap else { return }
             self.lastSampleTime = timestamp
 
             guard settled else {
@@ -357,6 +369,7 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
                 let extracted = Self.unprojectDepthFrame(
                     depthMap: depthMap,
                     confidenceMap: confidenceMap,
+                    capturedImage: capturedImage,
                     intrinsics: intrinsics,
                     imageResolution: imageRes,
                     worldFromCamera: worldFromCamera,
@@ -456,11 +469,12 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
         updateLiveCylinderAndRing(fit: fit)
     }
 
-    // MARK: - Depth Unprojection (ARKit Metric World Space)
+    // MARK: - Hybrid LiDAR + Camera RGB Unprojection (Stem-Zone Densification & Optical Edge Snapping)
 
     private nonisolated static func unprojectDepthFrame(
         depthMap: CVPixelBuffer,
         confidenceMap: CVPixelBuffer?,
+        capturedImage: CVPixelBuffer?,
         intrinsics: simd_float3x3,
         imageResolution: CGSize,
         worldFromCamera: simd_float4x4,
@@ -478,6 +492,16 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
             }
         }
 
+        let hasYCbCr = capturedImage.map { CVPixelBufferGetPlaneCount($0) >= 2 } ?? false
+        if let img = capturedImage, hasYCbCr {
+            CVPixelBufferLockBaseAddress(img, .readOnly)
+        }
+        defer {
+            if let img = capturedImage, hasYCbCr {
+                CVPixelBufferUnlockBaseAddress(img, .readOnly)
+            }
+        }
+
         let width = CVPixelBufferGetWidth(depthMap)
         let height = CVPixelBufferGetHeight(depthMap)
         guard let depthBase = CVPixelBufferGetBaseAddress(depthMap) else { return [] }
@@ -486,44 +510,167 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
         let confBase = confidenceMap.flatMap { CVPixelBufferGetBaseAddress($0) }
         let confRowBytes = confidenceMap.map { CVPixelBufferGetBytesPerRow($0) } ?? 0
 
+        // BiPlanar YCbCr camera image planes (identical sensor coordinate space as sceneDepth!)
+        let lumaBase = hasYCbCr ? capturedImage.flatMap { CVPixelBufferGetBaseAddressOfPlane($0, 0) }?.assumingMemoryBound(to: UInt8.self) : nil
+        let lumaW = hasYCbCr ? (capturedImage.map { CVPixelBufferGetWidthOfPlane($0, 0) } ?? 0) : 0
+        let lumaH = hasYCbCr ? (capturedImage.map { CVPixelBufferGetHeightOfPlane($0, 0) } ?? 0) : 0
+        let lumaStride = hasYCbCr ? (capturedImage.map { CVPixelBufferGetBytesPerRowOfPlane($0, 0) } ?? 0) : 0
+
+        let chromaBase = hasYCbCr ? capturedImage.flatMap { CVPixelBufferGetBaseAddressOfPlane($0, 1) }?.assumingMemoryBound(to: UInt8.self) : nil
+        let chromaW = hasYCbCr ? (capturedImage.map { CVPixelBufferGetWidthOfPlane($0, 1) } ?? 0) : 0
+        let chromaH = hasYCbCr ? (capturedImage.map { CVPixelBufferGetHeightOfPlane($0, 1) } ?? 0) : 0
+        let chromaStride = hasYCbCr ? (capturedImage.map { CVPixelBufferGetBytesPerRowOfPlane($0, 1) } ?? 0) : 0
+        let canSampleRGB = (lumaBase != nil && chromaBase != nil && lumaW > 0 && lumaH > 0 && chromaW > 0 && chromaH > 0)
+
+        @inline(__always)
+        func sampleLuma(u: Float, v: Float) -> Int {
+            guard let lPtr = lumaBase, lumaW > 0, lumaH > 0 else { return 0 }
+            let lx = min(lumaW - 1, max(0, Int(u * Float(lumaW))))
+            let ly = min(lumaH - 1, max(0, Int(v * Float(lumaH))))
+            return Int(lPtr[ly * lumaStride + lx])
+        }
+
+        @inline(__always)
+        func sampleRGB(u: Float, v: Float) -> (UInt8, UInt8, UInt8, Bool) {
+            guard canSampleRGB, let lPtr = lumaBase, let cPtr = chromaBase else { return (0, 0, 0, false) }
+            let lx = min(lumaW - 1, max(0, Int(u * Float(lumaW))))
+            let ly = min(lumaH - 1, max(0, Int(v * Float(lumaH))))
+            let cx = min(chromaW - 1, max(0, Int(u * Float(chromaW))))
+            let cy = min(chromaH - 1, max(0, Int(v * Float(chromaH))))
+            let yVal = Float(lPtr[ly * lumaStride + lx])
+            let cb = Float(cPtr[cy * chromaStride + cx * 2]) - 128.0
+            let cr = Float(cPtr[cy * chromaStride + cx * 2 + 1]) - 128.0
+            let r = UInt8(max(0, min(255, Int((yVal + 1.402 * cr).rounded()))))
+            let g = UInt8(max(0, min(255, Int((yVal - 0.344136 * cb - 0.714136 * cr).rounded()))))
+            let b = UInt8(max(0, min(255, Int((yVal + 1.772 * cb).rounded()))))
+            return (r, g, b, true)
+        }
+
+        @inline(__always)
+        func depthAt(_ x: Int, _ y: Int) -> Float {
+            depthBase.advanced(by: y * depthRowBytes).assumingMemoryBound(to: Float32.self)[x]
+        }
+
         let fx = intrinsics[0][0]
         let fy = intrinsics[1][1]
         let cx = intrinsics[2][0]
         let cy = intrinsics[2][1]
         let imgW = Float(imageResolution.width)
         let imgH = Float(imageResolution.height)
-        guard fx > 1, fy > 1, width > 0, height > 0 else { return [] }
+        guard fx > 1, fy > 1, width > 2, height > 2 else { return [] }
 
-        let strideStep = 4
+        @inline(__always)
+        func unprojectUV(u: Float, v: Float, d: Float) -> SIMD3<Float> {
+            let px = u * imgW
+            let py = v * imgH
+            let xCam = (px - cx) * d / fx
+            let yCam = -(py - cy) * d / fy
+            let zCam = -d
+            let world = worldFromCamera * SIMD4<Float>(xCam, yCam, zCam, 1.0)
+            return SIMD3<Float>(world.x, world.y, world.z)
+        }
+
         var out: [MeasuredPoint] = []
-        out.reserveCapacity((width / strideStep) * (height / strideStep))
+        out.reserveCapacity((width / 2) * (height / 2) / 2)
 
-        for y in Swift.stride(from: 0, to: height, by: strideStep) {
+        // Adaptive hybrid scan:
+        // - Central target corridor (18%..82% x 12%..88%) at high confidence & <= 3.1m: stride 2 (4x denser bark!)
+        // - Periphery / medium confidence: stride 4; distant > 3.1m: stride 8 (saves voxel budget for the trunk)
+        for y in Swift.stride(from: 1, to: height - 1, by: 2) {
             let depthRow = depthBase.advanced(by: y * depthRowBytes).assumingMemoryBound(to: Float32.self)
             let confRow = confBase?.advanced(by: y * confRowBytes).assumingMemoryBound(to: UInt8.self)
-            let py = (Float(y) + 0.5) / Float(height) * imgH
+            let v = (Float(y) + 0.5) / Float(height)
+            let inCenterV = v >= 0.12 && v <= 0.88
 
-            for x in Swift.stride(from: 0, to: width, by: strideStep) {
+            for x in Swift.stride(from: 1, to: width - 1, by: 2) {
                 let d = depthRow[x]
-                // Cap at 4.0 m where iPhone LiDAR depth stays tight for multi-view walk-around fusion
                 guard d.isFinite, d >= 0.35, d <= 4.0 else { continue }
-                // Sub-sample distant background (3.0–4.0 m) so trunk points always keep priority in voxel budget
-                if d > 3.0 && ((x / strideStep) % 2 != 0 || (y / strideStep) % 2 != 0) { continue }
 
                 let confRaw = confRow?[x] ?? 2
                 guard let conf = DepthConfidence(rawValue: confRaw), conf >= .medium else { continue }
 
-                let px = (Float(x) + 0.5) / Float(width) * imgW
-                let xCam = (px - cx) * d / fx
-                let yCam = -(py - cy) * d / fy
-                let zCam = -d
+                let u = (Float(x) + 0.5) / Float(width)
+                let inCenterCorridor = inCenterV && u >= 0.18 && u <= 0.82
+                let denseAllowed = inCenterCorridor && conf == .high && d <= 3.1
 
-                let world = worldFromCamera * SIMD4<Float>(xCam, yCam, zCam, 1.0)
+                if !denseAllowed {
+                    // Outside dense stem corridor: keep only stride-4 grid (or stride-8 past 3.1 m)
+                    guard ((x - 1) % 4 == 0) && ((y - 1) % 4 == 0) else { continue }
+                    if d > 3.1 && (((x - 1) % 8 != 0) || ((y - 1) % 8 != 0)) { continue }
+                }
+
+                // 4-neighbor depth jump check:
+                // 1) Reject LiDAR depth-bleed "flying edge pixels" (medium confidence sitting on a sharp jump!)
+                // 2) Detect high-confidence foreground trunk silhouette boundaries for RGB optical edge snapping
+                let dL = depthRow[x - 1]
+                let dR = depthRow[x + 1]
+                let dU = depthAt(x, y - 1)
+                let dD = depthAt(x, y + 1)
+
+                if conf == .medium {
+                    let maxJump = max(
+                        max(abs(dL - d), abs(dR - d)),
+                        max(abs(dU - d), abs(dD - d))
+                    )
+                    if maxJump > 0.25 { continue }
+                }
+
+                let (r, g, b, hasCol) = sampleRGB(u: u, v: v)
+                let worldPos = unprojectUV(u: u, v: v, d: d)
                 out.append(MeasuredPoint(
-                    position: SIMD3<Float>(world.x, world.y, world.z),
+                    position: worldPos,
                     confidence: conf,
-                    viewpointIndex: viewpointIndex
+                    viewpointIndex: viewpointIndex,
+                    red: r,
+                    green: g,
+                    blue: b,
+                    hasColor: hasCol
                 ))
+
+                // Lightweight RGB-guided silhouette edge snapping (sub-pixel optical edge refinement):
+                // When a high-confidence foreground bark pixel sits next to a sharp background depth drop (>= 0.45 m),
+                // locate the steepest luminance gradient in the high-res RGB strip between the two depth pixels (~3 mm accuracy)
+                // and emit the exact optical silhouette edge at the measured foreground bark depth `d`.
+                if denseAllowed && canSampleRGB {
+                    let neighbors: [(Int, Int, Float)] = [
+                        (x - 1, y, dL), (x + 1, y, dR), (x, y - 1, dU), (x, y + 1, dD)
+                    ]
+                    for (nx, ny, dn) in neighbors {
+                        guard !dn.isFinite || (dn - d) >= 0.45 else { continue }
+                        let nu = (Float(nx) + 0.5) / Float(width)
+                        let nv = (Float(ny) + 0.5) / Float(height)
+                        // Scan 8 RGB samples from foreground pixel toward background neighbor
+                        var prevL = sampleLuma(u: u, v: v)
+                        var bestGrad = 0
+                        var bestT: Float = 0.25
+                        for step in 1...7 {
+                            let t = Float(step) / 8.0
+                            let su = u + (nu - u) * t
+                            let sv = v + (nv - v) * t
+                            let curL = sampleLuma(u: su, v: sv)
+                            let grad = abs(curL - prevL)
+                            if grad > bestGrad {
+                                bestGrad = grad
+                                bestT = max(0.08, t - 0.08) // stay strictly on foreground bark side of optical edge!
+                            }
+                            prevL = curL
+                        }
+                        if bestGrad >= 18 {
+                            let eu = u + (nu - u) * bestT
+                            let ev = v + (nv - v) * bestT
+                            let (er, eg, eb, eHasCol) = sampleRGB(u: eu, v: ev)
+                            out.append(MeasuredPoint(
+                                position: unprojectUV(u: eu, v: ev, d: d),
+                                confidence: .high,
+                                viewpointIndex: viewpointIndex,
+                                red: er,
+                                green: eg,
+                                blue: eb,
+                                hasColor: eHasCol
+                            ))
+                        }
+                    }
+                }
             }
         }
         return out

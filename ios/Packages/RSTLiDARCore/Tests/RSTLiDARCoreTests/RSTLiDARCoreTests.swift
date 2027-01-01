@@ -769,6 +769,70 @@ final class RSTLiDARCoreTests: XCTestCase {
         }
     }
 
+    func testLAS12Format2RoundTripPreservesRGBAndASPRSClassification() throws {
+        let measured = [
+            MeasuredPoint(position: SIMD3(0.10, 1.30, -2.10), confidence: .high, viewpointIndex: 0, red: 96, green: 84, blue: 62, hasColor: true, classification: .stem),
+            MeasuredPoint(position: SIMD3(0.45, 0.01, -2.00), confidence: .high, viewpointIndex: 0, red: 118, green: 102, blue: 70, hasColor: true, classification: .ground),
+            MeasuredPoint(position: SIMD3(1.10, 0.85, -1.60), confidence: .medium, viewpointIndex: 1, red: 45, green: 110, blue: 38, hasColor: true, classification: .lowVegetation)
+        ]
+
+        let lasData = try LASWriter.encode(points: measured)
+        XCTAssertEqual(lasData.count, LASWriter.headerSize + measured.count * LASWriter.pointRecordLengthFormat2)
+
+        let parsed = try LASReader.decode(lasData)
+        XCTAssertEqual(parsed.versionMajor, 1)
+        XCTAssertEqual(parsed.versionMinor, 2)
+        XCTAssertEqual(parsed.pointFormat, 2)
+        XCTAssertEqual(parsed.pointRecordLength, 26)
+        XCTAssertEqual(parsed.classifications, [5, 2, 3])
+        let colors = try XCTUnwrap(parsed.colorsRGB16)
+        XCTAssertEqual(colors.count, 3)
+        XCTAssertEqual(colors[0], SIMD3<UInt16>(96 * 257, 84 * 257, 62 * 257))
+        XCTAssertEqual(colors[1], SIMD3<UInt16>(118 * 257, 102 * 257, 70 * 257))
+        XCTAssertEqual(colors[2], SIMD3<UInt16>(45 * 257, 110 * 257, 38 * 257))
+    }
+
+    func testPointClassificationSeparatesStemGroundAndSurroundingShrubs() throws {
+        let base = SIMD3<Float>(0, 0, -2.5)
+        var cloud = makeGroundPoints(centerXZ: SIMD2(0, -2.5), radius: 2.0)
+        cloud += makeCylinderPoints(
+            base: base,
+            radiusAtHeight: { _ in 0.45 },
+            heightRange: 0.20...2.20,
+            heightStep: 0.03,
+            angleRangeDeg: -75...75,
+            angleStepDeg: 4.0,
+            viewpointCount: 2
+        )
+        // Add a nearby bush point and a distant background point
+        let bushPt = MeasuredPoint(position: SIMD3(1.15, 0.90, -2.0), confidence: .medium, viewpointIndex: 0, red: 50, green: 120, blue: 40, hasColor: true)
+        let bgPt = MeasuredPoint(position: SIMD3(3.20, 1.50, -3.5), confidence: .medium, viewpointIndex: 0, red: 180, green: 190, blue: 200, hasColor: true)
+        cloud.append(bushPt)
+        cloud.append(bgPt)
+
+        let fit = TrunkFittingEngine.fit(
+            points: cloud,
+            targetRayOrigin: SIMD3(0, 1.3, 0),
+            targetRayDirection: SIMD3(0, 0, -1),
+            cameraPositions: [SIMD3(-0.3, 1.3, 0), SIMD3(0.3, 1.3, 0)],
+            heightMode: .dbh130cm
+        )
+        XCTAssertTrue(fit.isValid)
+
+        let classified = TrunkFittingEngine.classifyPoints(cloud, using: fit)
+        XCTAssertEqual(classified.count, cloud.count)
+
+        let stemCount = classified.filter { $0.classification == .stem }.count
+        let groundCount = classified.filter { $0.classification == .ground }.count
+        XCTAssertGreaterThan(stemCount, 500)
+        XCTAssertGreaterThan(groundCount, 200)
+        XCTAssertEqual(classified[classified.count - 2].classification, .lowVegetation)
+        XCTAssertEqual(classified[classified.count - 1].classification, .unclassified)
+        // RGB color must be preserved verbatim
+        XCTAssertEqual(classified[classified.count - 2].green, 120)
+        XCTAssertTrue(classified[classified.count - 2].hasColor)
+    }
+
     func testSessionCacheSweepsOrphanedCachesWhilePreservingUserExportedLAS() async throws {
         let tempBase = FileManager.default.temporaryDirectory.appendingPathComponent("rst-lidar-cache-test-\(UUID().uuidString)")
         let userExportDir = FileManager.default.temporaryDirectory.appendingPathComponent("rst-user-export-\(UUID().uuidString)")

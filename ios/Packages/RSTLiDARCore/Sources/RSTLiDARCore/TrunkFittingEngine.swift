@@ -637,6 +637,60 @@ public enum TrunkFittingEngine {
         )
     }
 
+    /// Classifies every measured point into standard ASPRS LAS classes using the fitted ground plane
+    /// and 3D stem cylinder (`2 = Ground/Mark`, `5 = Tree Stem/Stam`, `3 = Low Veg/Sly`, `1 = Unclassified/Övrigt`).
+    /// Never adds, removes, or alters any 3D coordinates or RGB colors.
+    public static func classifyPoints(_ points: [MeasuredPoint], using fit: TrunkFitResult) -> [MeasuredPoint] {
+        guard !points.isEmpty else { return [] }
+        let groundPt = fit.groundPointWorld
+        let groundNorm = fit.groundNormalWorld.map { simd_normalize($0) }
+        let hasStem = fit.isValid && fit.stemBaseWorld != nil && fit.stemAxisWorld != nil && fit.slice != nil
+        let stemBase = fit.stemBaseWorld ?? .zero
+        let stemAxis = fit.stemAxisWorld.map { simd_normalize($0) } ?? SIMD3<Float>(0, 1, 0)
+        let stemRadius = Float(fit.slice?.radiusMeters ?? 0)
+        let maxStemHeight = Float(max(3.6, (fit.fittedCylinderHeightMeters ?? 2.2) + 1.6))
+
+        var out: [MeasuredPoint] = []
+        out.reserveCapacity(points.count)
+
+        for var pt in points {
+            var hGround: Float = 0.5
+            if let gp = groundPt, let gn = groundNorm {
+                hGround = simd_dot(pt.position - gp, gn)
+            }
+
+            if hasStem {
+                let rel = pt.position - stemBase
+                let along = simd_dot(rel, stemAxis)
+                let proj = stemBase + stemAxis * along
+                let radialDist = simd_distance(pt.position, proj)
+
+                // Adaptive radial bark shell: accounts for bark roughness, minor taper, and root flare near base
+                let baseMargin = max(Float(0.08), min(Float(0.24), stemRadius * 0.26))
+                let rootFlareBonus: Float = along < 0.55 ? (0.55 - max(0, along)) * 0.35 : 0
+                let crownBonus: Float = along > 2.2 ? (along - 2.2) * 0.12 : 0
+                let outerLimit = stemRadius + baseMargin + rootFlareBonus + crownBonus
+                let innerLimit = max(Float(0), stemRadius - max(Float(0.14), stemRadius * 0.35))
+
+                if along >= 0.10 && along <= maxStemHeight && radialDist <= outerLimit && radialDist >= innerLimit {
+                    pt.classification = .stem
+                } else if groundPt != nil && abs(hGround) <= 0.14 {
+                    pt.classification = .ground
+                } else if along > 0.10 && along <= 2.30 && radialDist <= stemRadius + 1.85 {
+                    pt.classification = .lowVegetation
+                } else {
+                    pt.classification = .unclassified
+                }
+            } else if groundPt != nil && abs(hGround) <= 0.14 {
+                pt.classification = .ground
+            } else {
+                pt.classification = .unclassified
+            }
+            out.append(pt)
+        }
+        return out
+    }
+
     // MARK: - Aim Anchor
 
     private static func resolveAimAnchor(

@@ -12,17 +12,51 @@ public enum DepthConfidence: UInt8, Codable, Sendable, Comparable {
     }
 }
 
-/// A single actual measured 3D return in the local ARKit metric world frame (meters, Y-up).
+/// Standard ASPRS LAS 1.2 point classification codes used for Tree / Ground / Non-tree separation.
+public enum PointClassification: UInt8, Codable, Sendable, CaseIterable {
+    /// ASPRS 0: Created, never classified (default before geometric trunk/ground segmentation).
+    case neverClassified = 0
+    /// ASPRS 1: Unclassified / background (Övrigt).
+    case unclassified = 1
+    /// ASPRS 2: Ground plane (Mark).
+    case ground = 2
+    /// ASPRS 3: Low vegetation / bushes / twigs near stem (Sly).
+    case lowVegetation = 3
+    /// ASPRS 5: High vegetation / target tree stem (Stam).
+    case stem = 5
+}
+
+/// A single actual measured 3D return in the local ARKit metric world frame (meters, Y-up),
+/// optionally carrying sampled camera RGB color and ASPRS tree/ground classification.
 /// Never fabricated from fitted models.
 public struct MeasuredPoint: Equatable, Sendable {
     public var position: SIMD3<Float>
     public var confidence: DepthConfidence
     public var viewpointIndex: UInt16
+    public var red: UInt8
+    public var green: UInt8
+    public var blue: UInt8
+    public var hasColor: Bool
+    public var classification: PointClassification
 
-    public init(position: SIMD3<Float>, confidence: DepthConfidence = .high, viewpointIndex: UInt16 = 0) {
+    public init(
+        position: SIMD3<Float>,
+        confidence: DepthConfidence = .high,
+        viewpointIndex: UInt16 = 0,
+        red: UInt8 = 0,
+        green: UInt8 = 0,
+        blue: UInt8 = 0,
+        hasColor: Bool = false,
+        classification: PointClassification = .neverClassified
+    ) {
         self.position = position
         self.confidence = confidence
         self.viewpointIndex = viewpointIndex
+        self.red = red
+        self.green = green
+        self.blue = blue
+        self.hasColor = hasColor
+        self.classification = classification
     }
 }
 
@@ -100,7 +134,7 @@ public struct VoxelPointAccumulator: Sendable {
             )
 
             if let existing = voxels[key] {
-                if pt.confidence > existing.confidence {
+                if pt.confidence > existing.confidence || (pt.confidence == existing.confidence && pt.hasColor && !existing.hasColor) {
                     voxels[key] = pt
                 }
             } else if voxels.count < maxPoints {

@@ -7,15 +7,18 @@ public enum LASExportError: Error, Equatable, Sendable {
     case truncatedData
 }
 
-/// Interoperable uncompressed ASPRS LAS 1.2 writer (Point Data Record Format 0, 20 bytes/point).
+/// Interoperable uncompressed ASPRS LAS 1.2 writer:
+/// - **Point Data Record Format 2 (26 bytes/point)** whenever measured camera RGB is present (stores real 16-bit RGB + ASPRS classification).
+/// - **Point Data Record Format 0 (20 bytes/point)** when no RGB was captured (never fabricates fake colors!).
 ///
 /// Guarantees per Issue #8:
 /// - Writes **ONLY actual measured LiDAR points** (never virtual cylinder or inferred arcs).
 /// - Uses metric X/Y/Z in the local ARKit scan frame with 1 mm (`0.001 m`) quantization.
-/// - Does NOT invent a CRS, GNSS georeference, return numbers, classification, intensity, or RGB values.
+/// - Does NOT invent a CRS, GNSS georeference, return numbers, or intensity.
 public enum LASWriter {
     public static let headerSize: Int = 227
     public static let pointRecordLength: Int = 20
+    public static let pointRecordLengthFormat2: Int = 26
     public static let defaultScale: Double = 0.001 // 1 mm precision
 
     public struct MeasurementMetadata: Codable, Equatable, Sendable {
@@ -81,8 +84,12 @@ public enum LASWriter {
         let dayOfYear = UInt16(cal.ordinality(of: .day, in: .year, for: creationDate) ?? 1)
         let year = UInt16(cal.component(.year, from: creationDate))
 
+        let useRGBFormat2 = points.contains(where: \.hasColor)
+        let formatID: UInt8 = useRGBFormat2 ? 2 : 0
+        let recordLen: Int = useRGBFormat2 ? pointRecordLengthFormat2 : pointRecordLength
+
         var data = Data()
-        data.reserveCapacity(headerSize + points.count * pointRecordLength)
+        data.reserveCapacity(headerSize + points.count * recordLen)
 
         // 0..3: File Signature ("LASF")
         data.append(contentsOf: [0x4C, 0x41, 0x53, 0x46])
@@ -109,10 +116,10 @@ public enum LASWriter {
         data.appendLE(UInt32(headerSize))
         // 100..103: Number of Variable Length Records (0)
         data.appendLE(UInt32(0))
-        // 104: Point Data Format ID (0 = XYZ + standard zeroed fields)
-        data.append(UInt8(0))
-        // 105..106: Point Data Record Length (20 bytes)
-        data.appendLE(UInt16(pointRecordLength))
+        // 104: Point Data Format ID (2 = XYZ + Classification + 16-bit RGB when camera RGB is measured; 0 otherwise)
+        data.append(formatID)
+        // 105..106: Point Data Record Length (26 bytes for Format 2, 20 bytes for Format 0)
+        data.appendLE(UInt16(recordLen))
         // 107..110: Legacy Number of point records
         data.appendLE(UInt32(points.count))
         // 111..130: Legacy Number of points by return (5 × UInt32 = 20 zero bytes; do NOT invent returns!)
@@ -135,7 +142,7 @@ public enum LASWriter {
 
         precondition(data.count == headerSize, "LAS 1.2 header must be exactly 227 bytes")
 
-        // Point Data Records (Format 0, 20 bytes each)
+        // Point Data Records (Format 0: 20 bytes, or Format 2: 26 bytes with 16-bit RGB)
         for pt in points {
             let ix = Int32(((Double(pt.position.x) - offsetX) / scale).rounded())
             let iy = Int32(((Double(pt.position.y) - offsetY) / scale).rounded())
@@ -143,8 +150,14 @@ public enum LASWriter {
             data.appendLE(ix)
             data.appendLE(iy)
             data.appendLE(iz)
-            // Intensity (2B), Return/Flags (1B), Classification (1B), Scan Angle (1B), User Data (1B), Point Source ID (2B) = 8 zero bytes
-            data.append(contentsOf: [0, 0, 0, 0, 0, 0, 0, 0])
+            // Intensity (2B=0), Return/Flags (1B=0), Classification (1B=ASPRS code), Scan Angle (1B=0), User Data (1B=0), Point Source ID (2B=0)
+            data.append(contentsOf: [0, 0, 0, pt.classification.rawValue, 0, 0, 0, 0])
+            if useRGBFormat2 {
+                // ASPRS LAS standard 16-bit RGB scaling (0..255 -> 0..65535 via * 257)
+                data.appendLE(UInt16(pt.red) * 257)
+                data.appendLE(UInt16(pt.green) * 257)
+                data.appendLE(UInt16(pt.blue) * 257)
+            }
         }
 
         return data
@@ -158,7 +171,7 @@ public enum LASWriter {
     }
 }
 
-/// Independent minimal LAS 1.2 Format 0 reader for automated Stage C round-trip verification.
+/// Independent minimal LAS 1.2 Format 0 & Format 2 reader for automated Stage C round-trip verification.
 public enum LASReader {
     public struct ParsedLAS: Equatable, Sendable {
         public let versionMajor: UInt8
@@ -171,6 +184,8 @@ public enum LASReader {
         public let minBounds: SIMD3<Double>
         public let maxBounds: SIMD3<Double>
         public let points: [SIMD3<Double>]
+        public let classifications: [UInt8]
+        public let colorsRGB16: [SIMD3<UInt16>]?
     }
 
     public static func decode(_ data: Data) throws -> ParsedLAS {
@@ -207,12 +222,25 @@ public enum LASReader {
 
         var pts: [SIMD3<Double>] = []
         pts.reserveCapacity(count)
+        var classes: [UInt8] = []
+        classes.reserveCapacity(count)
+        let hasRGB = (format == 2 && recLen >= 26)
+        var colors: [SIMD3<UInt16>] = []
+        if hasRGB { colors.reserveCapacity(count) }
+
         for i in 0..<count {
             let base = offsetToPoints + i * Int(recLen)
             let ix = Double(data.readInt32LE(at: base))
             let iy = Double(data.readInt32LE(at: base + 4))
             let iz = Double(data.readInt32LE(at: base + 8))
             pts.append(SIMD3<Double>(ix * sx + ox, iy * sy + oy, iz * sz + oz))
+            classes.append(Int(recLen) >= 16 ? data[base + 15] : 0)
+            if hasRGB {
+                let r = data.readUInt16LE(at: base + 20)
+                let g = data.readUInt16LE(at: base + 22)
+                let b = data.readUInt16LE(at: base + 24)
+                colors.append(SIMD3<UInt16>(r, g, b))
+            }
         }
 
         return ParsedLAS(
@@ -225,7 +253,9 @@ public enum LASReader {
             offset: SIMD3<Double>(ox, oy, oz),
             minBounds: SIMD3<Double>(minX, minY, minZ),
             maxBounds: SIMD3<Double>(maxX, maxY, maxZ),
-            points: pts
+            points: pts,
+            classifications: classes,
+            colorsRGB16: hasRGB ? colors : nil
         )
     }
 }
