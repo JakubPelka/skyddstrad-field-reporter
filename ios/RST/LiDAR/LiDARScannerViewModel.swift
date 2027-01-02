@@ -47,6 +47,8 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
     @Published private(set) var isMeshSLAMActive: Bool = false
     @Published private(set) var latestRGBObservation: RGBTrunkObservation?
     @Published private(set) var currentFit: TrunkFitResult
+    @Published private(set) var hasLockedBestFit: Bool = false
+    @Published private(set) var bestFitUpgradeCount: Int = 0
     @Published private(set) var pointCount: Int = 0
     @Published private(set) var viewpointCount: Int = 0
     @Published private(set) var walkedDistanceMeters: Double = 0
@@ -55,12 +57,14 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
     @Published var heightMode: MeasurementHeightMode = .dbh130cm {
         didSet {
             heightModeSnapshot = heightMode
+            clearBestFitLock()
             triggerRefitNow()
         }
     }
     @Published var minFilterDiameterCm: Double? = TrunkFittingEngine.Config.defaultLowerFilterDiameterCm {
         didSet {
             minFilterDiameterCmSnapshot = minFilterDiameterCm
+            clearBestFitLock()
             triggerRefitNow()
         }
     }
@@ -71,6 +75,7 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
     private var pointCloudNode = SCNNode()
     private var cylinderNode = SCNNode()
     private var ringNode = SCNNode()
+    private var labelNode = SCNNode()
 
     // Background processing state (decoupled from 60fps AR render thread!)
     private let processingQueue = DispatchQueue(label: "se.perun.rst.lidar.processing", qos: .userInitiated)
@@ -96,7 +101,10 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
     private var latestRayDirection = SIMD3<Float>(0, 0, -1)
     private var elapsedTimer: Timer?
 
-    // Visual stabilization state for live AR cylinder & ring (prevents sudden jumps & 1-frame dropouts)
+    // Visual stabilization & Best-Fit lock state (eliminates flickering values so the user
+    // never has to hunt for the "best" moment — background scanning silently upgrades only on better fits!)
+    private var lockedBestFit: TrunkFitResult?
+    private var lastRenderedLabelSignature: String?
     private var consecutiveInvalidAfterLock: Int = 0
     private var smoothedBase: SIMD3<Float>?
     private var smoothedAxis: SIMD3<Float>?
@@ -116,6 +124,12 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
             overlayRootNode.addChildNode(pointCloudNode)
             overlayRootNode.addChildNode(cylinderNode)
             overlayRootNode.addChildNode(ringNode)
+            let billboard = SCNBillboardConstraint()
+            billboard.freeAxes = [.X, .Y]
+            labelNode.constraints = [billboard]
+            labelNode.renderingOrder = 100
+            labelNode.isHidden = true
+            overlayRootNode.addChildNode(labelNode)
         }
         startScanning()
     }
@@ -190,14 +204,23 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
         walkedDistanceMeters = 0
         latestRGBObservation = nil
         motionWarning = nil
+        clearBestFitLock()
+        pointCloudNode.geometry = nil
+    }
+
+    private func clearBestFitLock() {
+        lockedBestFit = nil
+        hasLockedBestFit = false
+        bestFitUpgradeCount = 0
+        lastRenderedLabelSignature = nil
         consecutiveInvalidAfterLock = 0
         smoothedBase = nil
         smoothedAxis = nil
         smoothedRadius = nil
         smoothedMeasHeight = nil
-        pointCloudNode.geometry = nil
         cylinderNode.isHidden = true
         ringNode.isHidden = true
+        labelNode.isHidden = true
     }
 
     func stopAndReleaseResources() {
@@ -209,6 +232,7 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
         pointCloudNode.geometry = nil
         cylinderNode.geometry = nil
         ringNode.geometry = nil
+        labelNode.geometry = nil
     }
 
     private func resetAccumulator() {
@@ -591,32 +615,51 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
         heightModeSnapshot = heightMode
         minFilterDiameterCmSnapshot = minFilterDiameterCm
 
-        // Anti-flicker hysteresis: if we already have a solid valid lock, tolerate up to 2 brief
-        // transient refit misses while stepping over roots/twigs before clearing the HUD/ring.
-        if !fit.isValid && currentFit.isValid {
-            if case .belowMinimumDiameterFilter = fit.guidance {
-                // User changed filter — show immediately!
-                consecutiveInvalidAfterLock = 0
-            } else if consecutiveInvalidAfterLock < 2 {
-                consecutiveInvalidAfterLock += 1
-                return
+        // If user enabled a minimum diameter filter and the detected trunk is below it, show immediately
+        if case .belowMinimumDiameterFilter = fit.guidance, lockedBestFit == nil {
+            currentFit = fit
+            updateLiveCylinderAndRing(fit: fit)
+            return
+        }
+
+        // Best-Fit Ratchet:
+        // Once a valid trunk candidate is found, lock and display it steadily (ring + floating AR tree label
+        // + bottom card). Background scanning continues silently and ONLY upgrades the displayed result when
+        // a meaningfully better candidate is achieved — never downgrading or flickering!
+        if let existingBest = lockedBestFit {
+            if TrunkFittingEngine.shouldPromoteCandidate(fit, over: existingBest) {
+                lockedBestFit = fit
+                hasLockedBestFit = true
+                bestFitUpgradeCount += 1
+                currentFit = fit
+                updateLiveCylinderAndRing(fit: fit)
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            } else {
+                // Keep showing the rock-solid best fit; only gently refresh label placement relative to camera
+                updateLabelPositionOnly(for: existingBest)
             }
+            return
         }
 
         if fit.isValid {
+            lockedBestFit = fit
+            hasLockedBestFit = true
+            bestFitUpgradeCount = 1
             consecutiveInvalidAfterLock = 0
+            currentFit = fit
+            if timeToFirstEstimateSeconds == nil {
+                timeToFirstEstimateSeconds = Date().timeIntervalSince(scanStartedAt)
+            }
+            updateLiveCylinderAndRing(fit: fit)
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         } else {
             smoothedBase = nil
             smoothedAxis = nil
             smoothedRadius = nil
             smoothedMeasHeight = nil
+            currentFit = fit
+            updateLiveCylinderAndRing(fit: fit)
         }
-
-        currentFit = fit
-        if fit.isValid && timeToFirstEstimateSeconds == nil {
-            timeToFirstEstimateSeconds = Date().timeIntervalSince(scanStartedAt)
-        }
-        updateLiveCylinderAndRing(fit: fit)
     }
 
     // MARK: - Hybrid LiDAR + Camera RGB Unprojection (Stem-Zone Densification & Optical Edge Snapping)
@@ -1067,6 +1110,7 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
               let measHeight = fit.actualMeasurementHeightMeters else {
             cylinderNode.isHidden = true
             ringNode.isHidden = true
+            labelNode.isHidden = true
             return
         }
 
@@ -1132,5 +1176,159 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
         ringNode.simdPosition = ringPos
         ringNode.simdOrientation = alignQuat
         ringNode.isHidden = false
+
+        // 3. Floating AR callout badge anchored directly on the tree above the measurement ring!
+        updateTreeCalloutLabel(
+            fit: fit,
+            ringPosition: ringPos,
+            stemAxis: renderAxis,
+            radiusMeters: Float(renderRadius)
+        )
+    }
+
+    private func updateLabelPositionOnly(for fit: TrunkFitResult) {
+        guard !labelNode.isHidden,
+              let base = smoothedBase ?? fit.stemBaseWorld,
+              let axis = smoothedAxis ?? fit.stemAxisWorld,
+              let radius = smoothedRadius ?? fit.slice?.radiusMeters,
+              let measHeight = smoothedMeasHeight ?? fit.actualMeasurementHeightMeters else { return }
+        let ringPos = base + simd_normalize(axis) * Float(measHeight)
+        positionTreeLabel(ringPosition: ringPos, stemAxis: simd_normalize(axis), radiusMeters: Float(radius))
+    }
+
+    private func positionTreeLabel(ringPosition: SIMD3<Float>, stemAxis: SIMD3<Float>, radiusMeters: Float) {
+        let camPos: SIMD3<Float> = {
+            if let t = arView?.session.currentFrame?.camera.transform {
+                return SIMD3<Float>(t.columns.3.x, t.columns.3.y, t.columns.3.z)
+            }
+            return SIMD3<Float>(0, ringPosition.y, 0)
+        }()
+        let horizToCam = SIMD3<Float>(camPos.x - ringPosition.x, 0, camPos.z - ringPosition.z)
+        let distToCam = simd_length(horizToCam)
+        let dirToCam = distToCam > 0.05 ? (horizToCam / distToCam) : SIMD3<Float>(0, 0, 1)
+
+        // Float 22 cm above the measurement ring and 9 cm in front of the bark toward the camera
+        labelNode.simdPosition = ringPosition + stemAxis * 0.22 + dirToCam * (radiusMeters + 0.09)
+
+        // Distance-adaptive physical width so text stays sharp from 1.2 m to 4.8 m
+        let desiredWidth = max(0.24, min(0.56, distToCam * 0.145))
+        let scale = desiredWidth / 0.36
+        labelNode.simdScale = SIMD3<Float>(repeating: scale)
+    }
+
+    private func updateTreeCalloutLabel(
+        fit: TrunkFitResult,
+        ringPosition: SIMD3<Float>,
+        stemAxis: SIMD3<Float>,
+        radiusMeters: Float
+    ) {
+        guard fit.isValid, let circ = fit.circumferenceCm, let diam = fit.diameterCm else {
+            labelNode.isHidden = true
+            return
+        }
+
+        let circInt = Int(circ.rounded())
+        let uncStr = fit.uncertaintyCm.map { "±\(Int($0.rounded())) cm" } ?? ""
+        let diamStr = String(format: "Ø %.1f cm", diam).replacingOccurrences(of: ".", with: ",")
+        let heightStr = fit.actualMeasurementHeightMeters.map { String(format: "%.2f m", $0).replacingOccurrences(of: ".", with: ",") } ?? "1,30 m"
+        let covInt = Int(fit.angularCoverageDegrees.rounded())
+        let hasRGB = (fit.rgbObservation?.bothEdgesDepthVerified == true && (fit.rgbObservation?.confidence ?? 0) >= 0.85)
+        let isSSTWarn = (fit.sstThresholdWarning != nil)
+
+        let signature = "\(circInt)|\(uncStr)|\(diamStr)|\(heightStr)|\(covInt)|\(fit.confidencePercent)|\(hasRGB)|\(isSSTWarn)"
+        if signature != lastRenderedLabelSignature {
+            lastRenderedLabelSignature = signature
+            let image = Self.renderTreeBadgeImage(
+                circumferenceCm: circInt,
+                uncertaintyText: uncStr,
+                diameterText: diamStr,
+                heightText: heightStr,
+                coverageDegrees: covInt,
+                confidencePercent: fit.confidencePercent,
+                hasLeadingRGB: hasRGB,
+                isSSTWarning: isSSTWarn
+            )
+            let plane = SCNPlane(width: 0.36, height: 0.155)
+            plane.cornerRadius = 0.024
+            let mat = SCNMaterial()
+            mat.lightingModel = .constant
+            mat.diffuse.contents = image
+            mat.isDoubleSided = true
+            mat.writesToDepthBuffer = false
+            mat.readsFromDepthBuffer = false
+            plane.materials = [mat]
+            labelNode.geometry = plane
+        }
+
+        positionTreeLabel(ringPosition: ringPosition, stemAxis: stemAxis, radiusMeters: radiusMeters)
+        labelNode.isHidden = false
+    }
+
+    private static func renderTreeBadgeImage(
+        circumferenceCm: Int,
+        uncertaintyText: String,
+        diameterText: String,
+        heightText: String,
+        coverageDegrees: Int,
+        confidencePercent: Int,
+        hasLeadingRGB: Bool,
+        isSSTWarning: Bool
+    ) -> UIImage {
+        let size = CGSize(width: 560, height: 240)
+        let renderer = UIGraphicsImageRenderer(size: size)
+        return renderer.image { ctx in
+            let rect = CGRect(origin: .zero, size: size).insetBy(dx: 6, dy: 6)
+            let bgPath = UIBezierPath(roundedRect: rect, cornerRadius: 34)
+
+            // Frosted dark forest-slate background
+            UIColor(red: 0.07, green: 0.13, blue: 0.11, alpha: 0.90).setFill()
+            bgPath.fill()
+
+            let accentColor = isSSTWarning
+                ? UIColor.systemOrange
+                : UIColor(red: 0.24, green: 0.85, blue: 0.50, alpha: 1.0)
+            accentColor.withAlphaComponent(0.95).setStroke()
+            bgPath.lineWidth = 6
+            bgPath.stroke()
+
+            // Top status badge line
+            let sensorTag = hasLeadingRGB ? "RGB+LiDAR" : "3D LiDAR"
+            let statusStr = isSSTWarning
+                ? "⚠ BÄSTA · \(confidencePercent)% · NÄRA SST-GRÄNS"
+                : "✓ BÄSTA PASSNING · \(confidencePercent)% · \(sensorTag)"
+            let statusAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 22, weight: .bold),
+                .foregroundColor: accentColor
+            ]
+            (statusStr as NSString).draw(at: CGPoint(x: 32, y: 24), withAttributes: statusAttrs)
+
+            // Main circumference headline
+            let mainText = "\(circumferenceCm) cm"
+            let mainAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.monospacedDigitSystemFont(ofSize: 74, weight: .heavy),
+                .foregroundColor: UIColor.white
+            ]
+            let mainSize = (mainText as NSString).size(withAttributes: mainAttrs)
+            (mainText as NSString).draw(at: CGPoint(x: 32, y: 60), withAttributes: mainAttrs)
+
+            if !uncertaintyText.isEmpty {
+                let uncAttrs: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.monospacedDigitSystemFont(ofSize: 34, weight: .semibold),
+                    .foregroundColor: UIColor(white: 0.82, alpha: 1.0)
+                ]
+                (uncertaintyText as NSString).draw(
+                    at: CGPoint(x: 32 + mainSize.width + 16, y: 94),
+                    withAttributes: uncAttrs
+                )
+            }
+
+            // Bottom detail line: Ø diameter · height · angular coverage
+            let detailStr = "\(diameterText)   ·   Höjd \(heightText)   ·   \(coverageDegrees)°"
+            let detailAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.monospacedDigitSystemFont(ofSize: 28, weight: .semibold),
+                .foregroundColor: UIColor(white: 0.90, alpha: 1.0)
+            ]
+            (detailStr as NSString).draw(at: CGPoint(x: 32, y: 168), withAttributes: detailAttrs)
+        }
     }
 }

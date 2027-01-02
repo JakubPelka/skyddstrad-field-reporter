@@ -247,6 +247,50 @@ public enum TrunkFittingEngine {
     /// perpendicular cross-section at DBH (1.3 m) or narrowest single-stem section ≤ 1.3 m.
     ///
     /// Completely deterministic (fixed-seed RANSAC) so Stage A unit tests are 100% reproducible.
+    public static func candidateQualityScore(_ fit: TrunkFitResult) -> Double {
+        guard fit.isValid else { return -1.0 }
+        var score = Double(fit.confidencePercent)
+        // Reward verified dual-edge RGB+LiDAR lock (field-validated ±0.5–2.5 cm precision)
+        if let rgb = fit.rgbObservation, rgb.bothEdgesDepthVerified {
+            if rgb.confidence >= 0.85 {
+                score += 14.0 * rgb.confidence
+            } else if rgb.confidence >= 0.65 {
+                score += 6.0 * rgb.confidence
+            }
+        }
+        // Reward real geometric coverage & multi-viewpoint walk-around
+        score += 0.12 * min(240.0, fit.angularCoverageDegrees)
+        score += 3.5 * Double(min(5, fit.independentViewpoints))
+        // Penalize noisy residual RMS or irregular cross-section
+        if let rms = fit.residualRMSCm {
+            score -= 4.0 * max(0.0, rms - 1.2)
+        }
+        if fit.isIrregularCrossSection {
+            score -= 5.0
+        }
+        return score
+    }
+
+    /// Best-fit ratchet deciding whether a new background fit should replace the currently locked
+    /// best measurement displayed on the tree. Prevents live value flickering and ensures the user
+    /// never has to "hunt" for the best moment before tapping Finish.
+    public static func shouldPromoteCandidate(_ candidate: TrunkFitResult, over currentBest: TrunkFitResult?) -> Bool {
+        guard candidate.isValid else { return false }
+        guard let best = currentBest, best.isValid else { return true }
+        let newScore = candidateQualityScore(candidate)
+        let oldScore = candidateQualityScore(best)
+        // Promote on clear overall quality gain (avoids micro-jitter)
+        if newScore >= oldScore + 2.5 {
+            return true
+        }
+        // Also promote when the user genuinely walked further around the trunk (+20° real arc coverage)
+        // without degrading overall fit quality noticeably.
+        if newScore >= oldScore - 1.5 && candidate.angularCoverageDegrees >= best.angularCoverageDegrees + 20.0 {
+            return true
+        }
+        return false
+    }
+
     public static func fit(
         points: [MeasuredPoint],
         targetRayOrigin: SIMD3<Float>,

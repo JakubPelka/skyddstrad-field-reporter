@@ -1225,4 +1225,48 @@ final class RSTLiDARCoreTests: XCTestCase {
         XCTAssertFalse(fused!.bothEdgesDepthVerified)
         XCTAssertLessThanOrEqual(fused!.confidence, 0.42 + 1e-6)
     }
+
+    func testBestFitRatchetPromotesBetterCandidateAndIgnoresWorseFluctuations() throws {
+        var cloud = makeGroundPoints(centerXZ: SIMD2(0, -2.5))
+        cloud += makeCylinderPoints(base: SIMD3(0, 0, -2.5), radiusAtHeight: { _ in 0.42 }, viewpointCount: 4)
+        let strongFit = TrunkFittingEngine.fit(
+            points: cloud,
+            targetRayOrigin: SIMD3(0, 1.3, 0),
+            targetRayDirection: SIMD3(0, 0, -1),
+            heightMode: .dbh130cm
+        )
+        XCTAssertTrue(strongFit.isValid)
+
+        // First valid fit always promotes over nil
+        XCTAssertTrue(TrunkFittingEngine.shouldPromoteCandidate(strongFit, over: nil))
+
+        // Invalid fit NEVER replaces a locked best fit
+        let invalidFit = TrunkFitResult.empty(guidance: .keepSweepingForCoverage, heightMode: .dbh130cm, totalPoints: 200, viewpoints: 1)
+        XCTAssertFalse(TrunkFittingEngine.shouldPromoteCandidate(invalidFit, over: strongFit))
+
+        // Identical fit does not churn/jitter
+        XCTAssertFalse(TrunkFittingEngine.shouldPromoteCandidate(strongFit, over: strongFit))
+
+        // A clearly higher-confidence fit with verified dual-edge RGB promotes over a weaker single-view fit
+        let weakRGB = RGBTrunkObservation(
+            cameraPositionWorld: SIMD3(0, 1.3, 0),
+            centerRayWorld: SIMD3(0, 0, -1),
+            frontDepthMeters: 2.08,
+            halfAngleRadians: asin(0.42 / 2.50),
+            estimatedRadiusMeters: 0.42,
+            estimatedCenterWorld: SIMD3(0, 1.3, -2.5),
+            confidence: 0.96,
+            consistentBandCount: 7,
+            bothEdgesDepthVerified: true
+        )
+        let upgradedFit = TrunkFittingEngine.fit(
+            points: cloud,
+            targetRayOrigin: SIMD3(0, 1.3, 0),
+            targetRayDirection: SIMD3(0, 0, -1),
+            rgbObservation: weakRGB,
+            heightMode: .dbh130cm
+        )
+        XCTAssertTrue(TrunkFittingEngine.shouldPromoteCandidate(upgradedFit, over: strongFit))
+        XCTAssertFalse(TrunkFittingEngine.shouldPromoteCandidate(strongFit, over: upgradedFit))
+    }
 }

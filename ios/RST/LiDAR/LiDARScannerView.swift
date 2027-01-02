@@ -163,18 +163,27 @@ struct LiDARScannerView: View {
         let fit = controller.currentFit
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                Label(
-                    fit.guidance == .noSuitableTrunkCandidate ? "Ingen stamkandidat" : fit.quality.rawValue,
-                    systemImage: fit.guidance == .noSuitableTrunkCandidate ? "viewfinder.trianglebadge.exclamationmark" : qualityIcon(fit.quality)
-                )
-                .font(.caption.weight(.bold))
-                .padding(.horizontal, 9)
-                .padding(.vertical, 3)
-                .background(
-                    (fit.guidance == .noSuitableTrunkCandidate ? Color.orange : qualityColor(fit.quality)).opacity(0.22),
-                    in: Capsule()
-                )
-                .foregroundStyle(fit.guidance == .noSuitableTrunkCandidate ? .orange : qualityColor(fit.quality))
+                if controller.hasLockedBestFit {
+                    Label("Bästa låst", systemImage: "lock.fill")
+                        .font(.caption.weight(.bold))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 3)
+                        .background(Color.green.opacity(0.22), in: Capsule())
+                        .foregroundStyle(.green)
+                } else {
+                    Label(
+                        fit.guidance == .noSuitableTrunkCandidate ? "Ingen stamkandidat" : fit.quality.rawValue,
+                        systemImage: fit.guidance == .noSuitableTrunkCandidate ? "viewfinder.trianglebadge.exclamationmark" : qualityIcon(fit.quality)
+                    )
+                    .font(.caption.weight(.bold))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3)
+                    .background(
+                        (fit.guidance == .noSuitableTrunkCandidate ? Color.orange : qualityColor(fit.quality)).opacity(0.22),
+                        in: Capsule()
+                    )
+                    .foregroundStyle(fit.guidance == .noSuitableTrunkCandidate ? .orange : qualityColor(fit.quality))
+                }
 
                 Text("Tillförlitlighet \(fit.confidencePercent)%")
                     .font(.caption2.weight(.semibold).monospacedDigit())
@@ -281,7 +290,11 @@ struct LiDARScannerView: View {
                 .padding(.vertical, 2)
             }
 
-            if fit.guidance != .noSuitableTrunkCandidate,
+            if controller.hasLockedBestFit && fit.isValid {
+                Text("Bästa hittills låst på stammen · skannar vidare i bakgrunden och uppdaterar bara vid bättre passning.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            } else if fit.guidance != .noSuitableTrunkCandidate,
                case .belowMinimumDiameterFilter = fit.guidance {
                 // Already shown above with filter action button
             } else if fit.guidance == .keepSweepingForCoverage && fit.angularCoverageDegrees > 0 {
