@@ -6,6 +6,7 @@ import SwiftUI
 struct LiDARScannerView: View {
     @StateObject private var controller = LiDARScannerController()
     let sessionCache: ScanSessionCache
+    @ObservedObject var locationManager: RSTLocationManager
     @Binding var minFilterEnabled: Bool
     @Binding var minFilterDiameterCm: Double
     let onCommitCircumference: (CompletedLiDARScan) -> Void
@@ -48,6 +49,7 @@ struct LiDARScannerView: View {
         }
         .onAppear {
             controller.minFilterDiameterCm = minFilterEnabled ? minFilterDiameterCm : nil
+            locationManager.startHeadingUpdates()
         }
         .onChange(of: minFilterEnabled) { _, enabled in
             controller.minFilterDiameterCm = enabled ? minFilterDiameterCm : nil
@@ -58,6 +60,7 @@ struct LiDARScannerView: View {
             }
         }
         .onDisappear {
+            locationManager.stopHeadingUpdates()
             controller.stopAndReleaseResources()
         }
         .sheet(isPresented: $showFilterSheet) {
@@ -65,17 +68,12 @@ struct LiDARScannerView: View {
         }
         .sheet(isPresented: $show2DReview) {
             if let scan = reviewScan {
-                CrossSection2DView(scan: scan, sessionCache: sessionCache, onOpen3D: {
-                    show2DReview = false
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                        show3DReview = true
-                    }
-                })
+                LiDARScanInspectorSheet(scan: scan, sessionCache: sessionCache, initialMode: .slice2D)
             }
         }
         .sheet(isPresented: $show3DReview) {
             if let scan = reviewScan {
-                PointCloud3DView(scan: scan, sessionCache: sessionCache)
+                LiDARScanInspectorSheet(scan: scan, sessionCache: sessionCache, initialMode: .pointCloud3D)
             }
         }
     }
@@ -108,7 +106,10 @@ struct LiDARScannerView: View {
             Button {
                 if DiagnosticLiDARArchive.isEnabled && controller.pointCount >= 500 {
                     Task {
-                        let snap = await controller.snapshotCompletedScan()
+                        let snap = await controller.snapshotCompletedScan(
+                            location: locationManager.currentLocation,
+                            headingDegrees: locationManager.currentHeadingDegrees
+                        )
                         DiagnosticLiDARArchive.archiveScan(snap, tag: "cancel")
                         controller.stopAndReleaseResources()
                         onCancel()
@@ -299,7 +300,7 @@ struct LiDARScannerView: View {
                 legendDot(color: .cyan, label: "Cylinder")
                 legendDot(color: .yellow, label: "Ring")
                 Spacer()
-                Text(controller.isMeshSLAMActive ? "IMU+SLAM+LiDAR" : "IMU+LiDAR")
+                Text(sensorFusionLabel)
                     .foregroundStyle(.green)
                 Text("·")
                 Text(minFilterEnabled ? "Ø \(Int(minFilterDiameterCm))–490" : "Ø 10–490")
@@ -316,7 +317,10 @@ struct LiDARScannerView: View {
         HStack(spacing: 10) {
             Button {
                 Task {
-                    reviewScan = await controller.snapshotCompletedScan()
+                    reviewScan = await controller.snapshotCompletedScan(
+                        location: locationManager.currentLocation,
+                        headingDegrees: locationManager.currentHeadingDegrees
+                    )
                     show2DReview = true
                 }
             } label: {
@@ -331,7 +335,10 @@ struct LiDARScannerView: View {
 
             Button {
                 Task {
-                    reviewScan = await controller.snapshotCompletedScan()
+                    reviewScan = await controller.snapshotCompletedScan(
+                        location: locationManager.currentLocation,
+                        headingDegrees: locationManager.currentHeadingDegrees
+                    )
                     show3DReview = true
                 }
             } label: {
@@ -346,7 +353,10 @@ struct LiDARScannerView: View {
 
             Button {
                 Task {
-                    let completed = await controller.snapshotCompletedScan()
+                    let completed = await controller.snapshotCompletedScan(
+                        location: locationManager.currentLocation,
+                        headingDegrees: locationManager.currentHeadingDegrees
+                    )
                     controller.stopAndReleaseResources()
                     UINotificationFeedbackGenerator().notificationOccurred(.success)
                     onCommitCircumference(completed)
@@ -507,6 +517,14 @@ struct LiDARScannerView: View {
         case .good: return "checkmark.circle"
         case .high: return "checkmark.seal.fill"
         }
+    }
+
+    private var sensorFusionLabel: String {
+        let hasRGB = (controller.latestRGBObservation?.confidence ?? 0) >= 0.55
+        if hasRGB {
+            return controller.isMeshSLAMActive ? "RGB+LiDAR+SLAM" : "RGB+LiDAR"
+        }
+        return controller.isMeshSLAMActive ? "IMU+SLAM+LiDAR" : "IMU+LiDAR"
     }
 
     private func legendDot(color: Color, label: String) -> some View {

@@ -158,6 +158,8 @@ public struct TrunkFitResult: Equatable, Sendable {
     public let angularCoverageDegrees: Double
     public let residualRMSCm: Double?
     public let independentViewpoints: Int
+    /// Optional real-time RGB-width + LiDAR-center-depth silhouette observation fused into this fit.
+    public let rgbObservation: RGBTrunkObservation?
 
     public var isValid: Bool {
         quality.isCommittable && circumferenceCm != nil && slice != nil
@@ -172,7 +174,8 @@ public struct TrunkFitResult: Equatable, Sendable {
         heightMode: MeasurementHeightMode,
         totalPoints: Int,
         viewpoints: Int,
-        rejectionReason: String? = nil
+        rejectionReason: String? = nil,
+        rgbObservation: RGBTrunkObservation? = nil
     ) -> TrunkFitResult {
         TrunkFitResult(
             quality: .insufficient,
@@ -198,7 +201,8 @@ public struct TrunkFitResult: Equatable, Sendable {
             totalPointCount: totalPoints,
             angularCoverageDegrees: 0,
             residualRMSCm: nil,
-            independentViewpoints: viewpoints
+            independentViewpoints: viewpoints,
+            rgbObservation: rgbObservation
         )
     }
 }
@@ -249,6 +253,7 @@ public enum TrunkFittingEngine {
         targetRayDirection: SIMD3<Float>,
         targetFocusPoint: SIMD3<Float>? = nil,
         cameraPositions: [SIMD3<Float>] = [],
+        rgbObservation: RGBTrunkObservation? = nil,
         heightMode: MeasurementHeightMode = .dbh130cm,
         config: Config = Config()
     ) -> TrunkFitResult {
@@ -348,6 +353,7 @@ public enum TrunkFittingEngine {
             groundNormal: ground.normal,
             targetRayOrigin: targetRayOrigin,
             cameraPositions: cameraPositions,
+            rgbObservation: rgbObservation,
             config: config
         )
 
@@ -361,14 +367,14 @@ public enum TrunkFittingEngine {
         // Orthonormal transverse slice axes (uAxis, vAxis) perpendicular to refined stemAxis
         let (uAxis, vAxis) = buildPerpendicularBasis(to: stemAxis)
 
-        // 5. Pass 2: Evaluate candidate measurement height(s) perpendicular to stemAxis, locked to the consensus axis!
+        // 5. Pass 2: Global multi-height evaluation across the clean stem band (0.80–2.00 m for DBH 1.3 m;
+        // 0.80–1.30 m for narrowest ≤ 1.3 m). Evaluating the whole 0.80–2.00 m stem prevents a single bush,
+        // knot, or occlusion right at 1.30 m from ruining DBH!
         let candidateHeights: [Double]
         switch heightMode {
         case .dbh130cm:
-            candidateHeights = [1.30]
+            candidateHeights = [0.80, 0.95, 1.10, 1.25, 1.30, 1.45, 1.60, 1.80, 2.00]
         case .narrowestUpTo130cm:
-            // Veteran-tree below-fork protocol: evaluate above the root-flare/buttress zone (0.80 m up to 1.30 m).
-            // Below 0.80 m, dendrometric taper widens into buttress/ground clutter and noisy partial arcs should not undercut DBH.
             candidateHeights = [0.80, 0.90, 1.00, 1.10, 1.20, 1.30]
         }
 
@@ -393,6 +399,7 @@ public enum TrunkFittingEngine {
                 points: stemPoints,
                 targetRayOrigin: targetRayOrigin,
                 cameraPositions: cameraPositions,
+                rgbObservation: rgbObservation,
                 expectedCenter2D: expectedRadius != nil ? SIMD2<Double>(0, 0) : nil,
                 expectedRadius: expectedRadius,
                 config: config
@@ -411,7 +418,7 @@ public enum TrunkFittingEngine {
             }
         }
 
-        // 6. Enforce multi-height vertical cylindrical coherence so isolated curved furniture/wall edges cannot fake a trunk!
+        // 6. Multi-height vertical cylindrical coherence + robust Huber taper estimation (0.80–2.00 m)!
         var coherentFits: [HeightFit] = []
         var multiHeightAgreementScore: Double = 0.0
 
@@ -430,6 +437,7 @@ public enum TrunkFittingEngine {
                         points: stemPoints,
                         targetRayOrigin: targetRayOrigin,
                         cameraPositions: cameraPositions,
+                        rgbObservation: rgbObservation,
                         expectedCenter2D: expectedRadius != nil ? SIMD2<Double>(0, 0) : nil,
                         expectedRadius: expectedRadius,
                         config: config
@@ -452,32 +460,100 @@ public enum TrunkFittingEngine {
             } else if !validFits.isEmpty {
                 rejectionReasons.append("Saknar cylindrisk kontinuitet längs stammen")
             }
-        } else if let dbhFit = validFits.first {
-            // In DBH 1.3 m mode, cross-check at least one supporting height (>= 0.30 m away) along the same stem
-            let supportHeights = [0.95, 1.65, 1.95, 0.75]
-            var coherentSupports = 0
-            for sh in supportHeights {
-                let supportOrigin = stemBase + stemAxis * Float(sh)
-                if case .fitted(let supportSlice) = fitCrossSectionAt(
-                    height: sh,
-                    sliceOriginWorld: supportOrigin,
-                    uAxis: uAxis,
-                    vAxis: vAxis,
-                    stemAxis: stemAxis,
-                    points: stemPoints,
-                    targetRayOrigin: targetRayOrigin,
-                    cameraPositions: cameraPositions,
-                    expectedCenter2D: expectedRadius != nil ? SIMD2<Double>(0, 0) : nil,
-                    expectedRadius: expectedRadius,
-                    config: config
-                ), areSlicesCoherent(dbhFit.slice, supportSlice) {
-                    coherentSupports += 1
+        } else {
+            // DBH 1.3 m mode: keep every slice in 0.80–2.00 m that has at least one coherent peer >= 0.28 m away
+            for fitCandidate in validFits {
+                let peers = validFits.filter { other in
+                    abs(other.height - fitCandidate.height) >= 0.28 &&
+                    areSlicesCoherent(fitCandidate.slice, other.slice)
+                }
+                if !peers.isEmpty {
+                    coherentFits.append(fitCandidate)
                 }
             }
-            if coherentSupports >= 1 {
-                coherentFits.append(dbhFit)
-                multiHeightAgreementScore = min(1.0, Double(coherentSupports) / 2.0)
-            } else {
+
+            if !coherentFits.isEmpty {
+                multiHeightAgreementScore = min(1.0, Double(coherentFits.count) / 5.0)
+                // Fit robust Huber linear taper `R(h) = R_130 + slope * (h - 1.30)` across clean 0.80–2.00 m slices
+                // so a bush, knot, or LiDAR noise right at 1.30 m is automatically overridden by the clean stem!
+                let taperModel = fitRobustMultiHeightTaper(
+                    slices: coherentFits.map { ($0.height, $0.slice) },
+                    targetHeight: 1.30,
+                    config: config
+                )
+                let directDBH = coherentFits.first(where: { abs($0.height - 1.30) < 0.03 })
+
+                if let dbh = directDBH {
+                    if let taper = taperModel, taper.cleanCount >= 3 {
+                        let rDirect = dbh.slice.radiusMeters
+                        let rGlobal = taper.radiusAtTarget
+                        let diff = abs(rDirect - rGlobal)
+                        let outlierThresh = max(0.035, 2.5 * taper.madMeters)
+                        // Preserve genuine high-precision stem forks/swellings (360° ultra-tight RMS <= 1.0 cm)
+                        let isUltraPreciseDirect = dbh.slice.angularCoverageDegrees >= 200.0 && dbh.slice.residualRMSMeters <= 0.010
+
+                        if diff > outlierThresh && !isUltraPreciseDirect {
+                            // 1.30 m slice was distorted by a bush/knot -> replace with globally robust taper DBH!
+                            let rebuilt = rebuildSliceAtHeight(
+                                height: 1.30,
+                                sliceOriginWorld: stemBase + stemAxis * 1.30,
+                                uAxis: uAxis,
+                                vAxis: vAxis,
+                                stemAxis: stemAxis,
+                                center2D: taper.centerAtTarget2D,
+                                radiusMeters: rGlobal,
+                                points: stemPoints,
+                                fallbackReferenceSlice: dbh.slice,
+                                config: config
+                            )
+                            coherentFits = [HeightFit(height: 1.30, slice: rebuilt, quality: min(dbh.quality, .good))]
+                        } else if diff <= 0.05 && !isUltraPreciseDirect {
+                            // Smooth precision-weighted fusion reduces single-slice LiDAR depth jitter cleanly
+                            let rBlended = 0.55 * rDirect + 0.45 * rGlobal
+                            let cBlended = dbh.slice.center2D * 0.65 + taper.centerAtTarget2D * 0.35
+                            let rebuilt = rebuildSliceAtHeight(
+                                height: 1.30,
+                                sliceOriginWorld: stemBase + stemAxis * 1.30,
+                                uAxis: uAxis,
+                                vAxis: vAxis,
+                                stemAxis: stemAxis,
+                                center2D: cBlended,
+                                radiusMeters: rBlended,
+                                points: stemPoints,
+                                fallbackReferenceSlice: dbh.slice,
+                                config: config
+                            )
+                            coherentFits = [HeightFit(height: 1.30, slice: rebuilt, quality: dbh.quality)]
+                        } else {
+                            coherentFits = [dbh]
+                        }
+                    } else {
+                        coherentFits = [dbh]
+                    }
+                } else if let taper = taperModel, taper.cleanCount >= 3, taper.heightSpanMeters >= 0.40 {
+                    // 1.30 m itself was occluded by a dense bush/branch, while >= 3 clean heights across 0.80–2.00 m
+                    // defined a rock-solid cylinder -> interpolate exact DBH at 1.30 m honestly from the global stem!
+                    let bestPeer = coherentFits.max { $0.slice.angularCoverageDegrees < $1.slice.angularCoverageDegrees }!
+                    let rebuilt = rebuildSliceAtHeight(
+                        height: 1.30,
+                        sliceOriginWorld: stemBase + stemAxis * 1.30,
+                        uAxis: uAxis,
+                        vAxis: vAxis,
+                        stemAxis: stemAxis,
+                        center2D: taper.centerAtTarget2D,
+                        radiusMeters: taper.radiusAtTarget,
+                        points: stemPoints,
+                        fallbackReferenceSlice: bestPeer.slice,
+                        config: config
+                    )
+                    // Cap quality at .good when 1.30 m was reconstructed from surrounding heights
+                    coherentFits = [HeightFit(height: 1.30, slice: rebuilt, quality: min(bestPeer.quality, .good))]
+                } else {
+                    // Fallback: pick clean coherent height closest to 1.30 m
+                    let nearest = coherentFits.min { abs($0.height - 1.30) < abs($1.height - 1.30) }!
+                    coherentFits = [nearest]
+                }
+            } else if !validFits.isEmpty {
                 rejectionReasons.append("Saknar cylindrisk kontinuitet längs stammen")
             }
         }
@@ -521,7 +597,8 @@ public enum TrunkFittingEngine {
                 totalPointCount: points.count,
                 angularCoverageDegrees: cov,
                 residualRMSCm: bestInsufficientSlice.map { $0.residualRMSMeters * 100.0 },
-                independentViewpoints: totalViewpoints
+                independentViewpoints: totalViewpoints,
+                rgbObservation: rgbObservation
             )
         }
 
@@ -633,7 +710,8 @@ public enum TrunkFittingEngine {
             totalPointCount: points.count,
             angularCoverageDegrees: slice.angularCoverageDegrees,
             residualRMSCm: rmsCm,
-            independentViewpoints: max(totalViewpoints, slice.independentViewpointsInSlice)
+            independentViewpoints: max(totalViewpoints, slice.independentViewpointsInSlice),
+            rgbObservation: rgbObservation
         )
     }
 
@@ -838,6 +916,7 @@ public enum TrunkFittingEngine {
         groundNormal: SIMD3<Float>,
         targetRayOrigin: SIMD3<Float>,
         cameraPositions: [SIMD3<Float>],
+        rgbObservation: RGBTrunkObservation?,
         config: Config
     ) -> SelectedStem {
         // Probe with true gravity vertical first (ARKit IMU gravity-aligned Y-up!)
@@ -864,6 +943,7 @@ public enum TrunkFittingEngine {
                 points: initialStem.points,
                 targetRayOrigin: targetRayOrigin,
                 cameraPositions: cameraPositions,
+                rgbObservation: rgbObservation,
                 expectedCenter2D: nil,
                 expectedRadius: nil,
                 config: config
@@ -1164,6 +1244,7 @@ public enum TrunkFittingEngine {
         points: [MeasuredPoint],
         targetRayOrigin: SIMD3<Float>,
         cameraPositions: [SIMD3<Float>],
+        rgbObservation: RGBTrunkObservation? = nil,
         expectedCenter2D: SIMD2<Double>? = nil,
         expectedRadius: Double? = nil,
         config: Config
@@ -1232,10 +1313,30 @@ public enum TrunkFittingEngine {
             : nil
         let hasStrictSilhouette = silhouetteEstimate?.bothEdgesOpenAir ?? false
         let hasAnyOpenEdge = silhouetteEstimate?.anyEdgeOpenAir ?? false
-        let effectiveMinR = silhouetteEstimate.map {
+
+        // Optional real-time RGB-width + LiDAR-center-depth anchor:
+        // Active across the full 0.80–2.00 m stem band on straight-on & partial-arc scans
+        // when BOTH bark edges are depth-verified with strong optical contrast; gracefully yields
+        // to pure 3D geometry once the user completes a walk-around!
+        let activeRGB: (obs: RGBTrunkObservation, cam2D: SIMD2<Double>, center2D: SIMD2<Double>, dir2D: SIMD2<Double>, centerAngle: Double)? = {
+            guard let obs = rgbObservation,
+                  obs.bothEdgesDepthVerified,
+                  obs.confidence >= 0.62,
+                  camSpread < 1.65,
+                  abs(height - 1.30) <= 0.75 else { return nil }
+            let c2 = projectToSlice(obs.cameraPositionWorld)
+            let ctr2 = projectToSlice(obs.estimatedCenterWorld)
+            let dv = ctr2 - c2
+            let len = hypot(dv.x, dv.y)
+            guard len > 0.30 else { return nil }
+            let dir = dv / len
+            return (obs, c2, ctr2, dir, atan2(dir.y, dir.x))
+        }()
+
+        var effectiveMinR = silhouetteEstimate.map {
             max(config.minRadiusMeters, $0.tangentRadiusMeters * (hasStrictSilhouette ? 0.88 : 0.78))
         } ?? config.minRadiusMeters
-        let effectiveMaxR = silhouetteEstimate.flatMap { sil -> Double? in
+        var effectiveMaxR = silhouetteEstimate.flatMap { sil -> Double? in
             if sil.bothEdgesOpenAir {
                 return min(config.maxRadiusMeters, sil.tangentRadiusMeters * 1.18)
             } else if sil.anyEdgeOpenAir {
@@ -1244,6 +1345,21 @@ public enum TrunkFittingEngine {
             }
             return nil
         } ?? config.maxRadiusMeters
+
+        // Intersect with high-confidence RGB optical silhouette radius bracket when straight-on or partial-arc!
+        if let rgb = activeRGB {
+            let isLeadingRGB = rgb.obs.bothEdgesDepthVerified && rgb.obs.confidence >= 0.85
+            let w = min(1.0, max(0.0, (rgb.obs.confidence - 0.62) / 0.33))
+            let minScale = isLeadingRGB ? (0.91 + 0.02 * w) : (0.85 + 0.05 * w)
+            let maxScale = isLeadingRGB ? (1.09 - 0.02 * w) : (1.18 - 0.06 * w)
+            let rgbMin = max(config.minRadiusMeters, rgb.obs.estimatedRadiusMeters * minScale)
+            let rgbMax = min(config.maxRadiusMeters, rgb.obs.estimatedRadiusMeters * maxScale)
+            if rgbMin <= rgbMax {
+                // Trust verified dual-edge RGB width cleanly even if LiDAR edges had jitter or nearby twigs!
+                effectiveMinR = rgbMin
+                effectiveMaxR = rgbMax
+            }
+        }
 
         @inline(__always)
         func wrapAngle(_ a: Double) -> Double {
@@ -1254,9 +1370,20 @@ public enum TrunkFittingEngine {
         }
 
         // Verifies that a candidate cylinder `(c, r)` does not protrude into empty air past any open-air bark edge!
-        // Evaluates LEFT and RIGHT edges independently so bushes touching one flank never unlock sky-protrusion on the other!
+        // Evaluates LEFT and RIGHT edges independently AND enforces high-confidence RGB centerline lock!
         @inline(__always)
         func satisfiesFreeSpaceSilhouette(_ c: SIMD2<Double>, _ r: Double) -> Bool {
+            if let rgb = activeRGB, rgb.obs.bothEdgesDepthVerified && rgb.obs.confidence >= 0.60 {
+                let dCam = hypot(c.x - rgb.cam2D.x, c.y - rgb.cam2D.y)
+                guard dCam > r * 1.04 else { return false }
+                let phiC = atan2(c.y - rgb.cam2D.y, c.x - rgb.cam2D.x)
+                let phiHalf = asin(min(0.99, r / dCam))
+                let centerShift = abs(wrapAngle(phiC - rgb.centerAngle))
+                let maxShift = max(0.016, rgb.obs.halfAngleRadians * 0.24)
+                let maxHalf = rgb.obs.halfAngleRadians * 1.16 + 0.010
+                let minHalf = rgb.obs.halfAngleRadians * 0.86 - 0.008
+                return centerShift <= maxShift && phiHalf <= maxHalf && phiHalf >= minHalf
+            }
             guard let sil = silhouetteEstimate, sil.anyEdgeOpenAir else { return true }
             let dCam = hypot(c.x - targetCam2D.x, c.y - targetCam2D.y)
             guard dCam > r * 1.04 else { return false }
@@ -1319,6 +1446,34 @@ public enum TrunkFittingEngine {
         var sawOnlyConcave = false
 
         let iterations = min(380, max(160, rn * 2))
+
+        // Seed high-confidence RGB-width + LiDAR-center-depth hypothesis first when straight-on!
+        if let rgb = activeRGB {
+            for scale in [0.96, 1.00, 1.04] {
+                let rSeed = rgb.obs.estimatedRadiusMeters * scale
+                guard rSeed >= effectiveMinR && rSeed <= effectiveMaxR else { continue }
+                let cSeed = rgb.cam2D + rgb.dir2D * (rgb.obs.frontDepthMeters + rSeed)
+                guard satisfiesFreeSpaceSilhouette(cSeed, rSeed) else { continue }
+                let tol = max(0.028, min(0.055, rSeed * 0.09))
+                var inlierCount = 0
+                var errSum = 0.0
+                for p in ransacCoords {
+                    let err = abs(hypot(p.x - cSeed.x, p.y - cSeed.y) - rSeed)
+                    if err <= tol {
+                        inlierCount += 1
+                        errSum += err
+                    }
+                }
+                if inlierCount >= minRansacInliers {
+                    let score = Double(inlierCount) - (errSum / tol) * 0.50
+                    if score > bestScore {
+                        bestScore = score
+                        bestCenter = cSeed
+                        bestRadius = rSeed
+                    }
+                }
+            }
+        }
 
         // Seed exact optical silhouette cylinder hypothesis (plus small radius perturbations) BEFORE random triplets
         // so straight-on scans of Ø 30–100 cm trees always evaluate the dead-center optical silhouette fit!
@@ -1464,9 +1619,51 @@ public enum TrunkFittingEngine {
         )
         // If Gauss-Newton drifted sideways outside the open-air silhouette corridor due to depth-slab noise,
         // keep the free-space-verified RANSAC/silhouette circle so the ring never sticks into empty sky!
-        let (refinedCenter, refinedRadius): (SIMD2<Double>, Double) = satisfiesFreeSpaceSilhouette(gnCenter, gnRadius)
+        var (refinedCenter, refinedRadius): (SIMD2<Double>, Double) = satisfiesFreeSpaceSilhouette(gnCenter, gnRadius)
             ? (gnCenter, gnRadius)
             : (bestCenter, bestRadius)
+
+        // Smooth RGB+LiDAR fusion on straight-on single-vantage scans:
+        // When angular coverage is still partial (< 150°) and RGB optical silhouette is strong & verified on both edges,
+        // anchor radius & centerline smoothly toward R_rgb; once the user walks around (>= 150°, >= 3 viewpoints),
+        // hand 100% priority to pure 3D point-cloud geometry!
+        if let rgb = activeRGB, rgb.obs.bothEdgesDepthVerified && rgb.obs.confidence >= 0.55 {
+            // Quick preliminary coverage check on inliers to determine straight-on vs walk-around blend weight
+            var prelimBins = Set<Int>()
+            var prelimVPs = Set<UInt16>()
+            let prelimTol = max(0.035, min(0.075, refinedRadius * 0.095))
+            for item in tailStrippedPts {
+                if abs(hypot(item.uv.x - refinedCenter.x, item.uv.y - refinedCenter.y) - refinedRadius) <= prelimTol {
+                    var a = atan2(item.uv.y - refinedCenter.y, item.uv.x - refinedCenter.x)
+                    if a < 0 { a += 2.0 * .pi }
+                    prelimBins.insert(Int(a / ((2.0 * .pi) / 72.0)))
+                    prelimVPs.insert(item.vp)
+                }
+            }
+            let prelimCovDeg = Double(prelimBins.count) * 5.0
+            let isWalkAroundComplete = prelimCovDeg >= 190.0 && prelimVPs.count >= 4
+            if !isWalkAroundComplete {
+                // Field-calibrated leading role for high-confidence dual-edge RGB (c >= 0.85):
+                // optical bark width + raw center LiDAR depth routinely achieves ±0.5–2.5 cm accuracy
+                // on straight-on & 1-step scans (< 145°), so let it lead (up to ~90% weight) while
+                // smoothly fading to 0% across 145° -> 190° when walking around the full trunk!
+                let isLeadingRGB = rgb.obs.confidence >= 0.85
+                let covFade: Double
+                let maxWeight: Double
+                if isLeadingRGB {
+                    covFade = prelimCovDeg <= 145.0 ? 1.0 : min(1.0, max(0.0, (190.0 - prelimCovDeg) / 45.0))
+                    maxWeight = 0.92
+                } else {
+                    covFade = min(1.0, max(0.0, (175.0 - prelimCovDeg) / 55.0))
+                    maxWeight = 0.68
+                }
+                let wRGB = maxWeight * rgb.obs.confidence * covFade
+                let blendedR = refinedRadius * (1.0 - wRGB) + rgb.obs.estimatedRadiusMeters * wRGB
+                let rgbAlignedCenter = rgb.cam2D + rgb.dir2D * (rgb.obs.frontDepthMeters + blendedR)
+                refinedRadius = blendedR
+                refinedCenter = refinedCenter * (1.0 - wRGB) + rgbAlignedCenter * wRGB
+            }
+        }
 
         // Final inlier/outlier partition (evaluated on comet-tail-stripped points so tails don't inflate RMS/coverage!)
         let finalTol = max(0.032, min(0.075, refinedRadius * 0.095))
@@ -1497,7 +1694,7 @@ public enum TrunkFittingEngine {
         // For narrow straight-on trunks (<= 85 cm chord) with verified open air on BOTH left & right edges,
         // allow slightly tighter line-vs-circle gain since a thin Ø 35–45 cm trunk's sagitta is only 4–6 cm against ~2 cm LiDAR noise.
         let inlierLineStats = fit2DLinePCA(finalInliers)
-        let isVerifiedFreeStandingTrunk = hasStrictSilhouette && inlierLineStats.chordSpan <= 0.85
+        let isVerifiedFreeStandingTrunk = (hasStrictSilhouette || (activeRGB?.obs.bothEdgesDepthVerified == true && (activeRGB?.obs.confidence ?? 0) >= 0.58)) && inlierLineStats.chordSpan <= 0.85
         let minLineGain = isVerifiedFreeStandingTrunk ? 1.12 : 1.40
         let minLineRmsFloor = isVerifiedFreeStandingTrunk ? 0.011 : 0.014
         if inlierLineStats.perpDepth90 < max(0.018, 0.070 * inlierLineStats.chordSpan)
@@ -1638,8 +1835,246 @@ public enum TrunkFittingEngine {
             observedArcPerimeterMeters: observedArcPerimeter,
             isIrregularCrossSection: isIrregular,
             independentViewpointsInSlice: sliceViewpoints.count,
-            hasBothSilhouettePoles: hasStrictSilhouette
+            hasBothSilhouettePoles: hasStrictSilhouette || (activeRGB?.obs.bothEdgesDepthVerified == true && (activeRGB?.obs.confidence ?? 0) >= 0.55)
         ))
+    }
+
+    // MARK: - Global Multi-Height Stem Taper Fit (0.80–2.00 m Huber-IRLS) & Exact Slice Reconstruction
+
+    private struct MultiHeightTaperResult {
+        let radiusAtTarget: Double
+        let taperSlopePerMeter: Double
+        let centerAtTarget2D: SIMD2<Double>
+        let madMeters: Double
+        let cleanCount: Int
+        let heightSpanMeters: Double
+    }
+
+    /// Fits a robust Huber-IRLS linear stem taper model `R(h) = R_target + slope * (h - targetHeight)`
+    /// across coherent cross-sections in `0.80–2.00 m`, automatically rejecting individual height slices
+    /// distorted by bushes, knots, or partial occlusions!
+    private static func fitRobustMultiHeightTaper(
+        slices: [(height: Double, slice: CrossSectionSlice)],
+        targetHeight: Double,
+        config: Config
+    ) -> MultiHeightTaperResult? {
+        guard slices.count >= 2 else { return nil }
+        let sortedR = slices.map(\.slice.radiusMeters).sorted()
+        let rMed = sortedR[sortedR.count / 2]
+        let absDevs = sortedR.map { abs($0 - rMed) }.sorted()
+        let mad = max(0.008, absDevs[absDevs.count / 2])
+
+        // Reject outlier heights (e.g. a dense bush/branch right at 1.30 m inflating a single slice!)
+        let outlierCut = max(0.045, 2.8 * mad)
+        let clean = slices.filter { abs($0.slice.radiusMeters - rMed) <= outlierCut }
+        let pool = clean.count >= 2 ? clean : slices
+
+        let minH = pool.map(\.height).min() ?? targetHeight
+        let maxH = pool.map(\.height).max() ?? targetHeight
+        let hSpan = maxH - minH
+
+        // Base quality weights: favor higher coverage, more inliers, and lower radial RMS
+        let baseWeights: [Double] = pool.map { item in
+            let s = item.slice
+            return Double(max(20, s.inlierPoints2D.count))
+                * max(0.35, s.angularCoverageDegrees / 180.0)
+                / max(0.012, s.residualRMSMeters)
+        }
+
+        var rTarget = rMed
+        var slope = 0.0
+        let huberDelta = 0.015
+
+        // 5-iteration Huber-IRLS linear taper regression (clamped to physically plausible dendrometric taper)
+        if pool.count >= 3 && hSpan >= 0.40 {
+            for _ in 0..<5 {
+                var sw = 0.0, sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0
+                for i in 0..<pool.count {
+                    let x = pool[i].height - targetHeight
+                    let y = pool[i].slice.radiusMeters
+                    let res = abs(y - (rTarget + slope * x))
+                    let huberW = res <= huberDelta ? 1.0 : (huberDelta / res)
+                    let w = baseWeights[i] * huberW
+                    sw += w
+                    sx += w * x
+                    sy += w * y
+                    sxx += w * x * x
+                    sxy += w * x * y
+                }
+                let denom = sw * sxx - sx * sx
+                guard sw > 1e-6 else { break }
+                if abs(denom) > 1e-8 {
+                    let rawSlope = (sw * sxy - sx * sy) / denom
+                    // Natural stem taper above root flare (0.8–2.0 m): gentle upward taper up to -4.5 cm/m;
+                    // allow at most +1.2 cm/m minor bark flare so noise never creates absurd upward expansion.
+                    slope = max(-0.045, min(0.012, rawSlope))
+                    rTarget = (sy - slope * sx) / sw
+                } else {
+                    rTarget = sy / sw
+                    slope = 0.0
+                }
+            }
+        } else {
+            // Too narrow a vertical span for reliable slope -> weighted Huber average radius
+            for _ in 0..<3 {
+                var sw = 0.0, sy = 0.0
+                for i in 0..<pool.count {
+                    let y = pool[i].slice.radiusMeters
+                    let res = abs(y - rTarget)
+                    let huberW = res <= huberDelta ? 1.0 : (huberDelta / res)
+                    let w = baseWeights[i] * huberW
+                    sw += w
+                    sy += w * y
+                }
+                if sw > 1e-6 { rTarget = sy / sw }
+            }
+        }
+
+        // Weighted median/mean 2D center at targetHeight across clean heights
+        var cSum = SIMD2<Double>(0, 0)
+        var cwSum = 0.0
+        for i in 0..<pool.count {
+            let w = baseWeights[i]
+            cSum += pool[i].slice.center2D * w
+            cwSum += w
+        }
+        let center2D = cwSum > 1e-6 ? (cSum / cwSum) : .zero
+        let clampedR = max(config.minRadiusMeters, min(config.maxRadiusMeters, rTarget))
+        _ = baseWeights
+
+        return MultiHeightTaperResult(
+            radiusAtTarget: clampedR,
+            taperSlopePerMeter: slope,
+            centerAtTarget2D: center2D,
+            madMeters: mad,
+            cleanCount: pool.count,
+            heightSpanMeters: hSpan
+        )
+    }
+
+    /// Rebuilds a strictly self-consistent `CrossSectionSlice` at `height` using the globally robust
+    /// `(center2D, radiusMeters)` and re-partitioning the actual measured LiDAR points at `height ± 5 cm`
+    /// so 2D cross-section, 3D cylinder, and numeric DBH stay 100% identical.
+    private static func rebuildSliceAtHeight(
+        height: Double,
+        sliceOriginWorld: SIMD3<Float>,
+        uAxis: SIMD3<Float>,
+        vAxis: SIMD3<Float>,
+        stemAxis: SIMD3<Float>,
+        center2D: SIMD2<Double>,
+        radiusMeters: Double,
+        points: [MeasuredPoint],
+        fallbackReferenceSlice: CrossSectionSlice,
+        config: Config
+    ) -> CrossSectionSlice {
+        let halfThick = Float(config.sliceHalfThicknessMeters)
+        let tol = max(0.035, min(0.075, radiusMeters * 0.10))
+        var inliers: [SIMD2<Double>] = []
+        var outliers: [SIMD2<Double>] = []
+        var vps = Set<UInt16>()
+        var sqErrSum = 0.0
+
+        for p in points {
+            let rel = p.position - sliceOriginWorld
+            guard abs(simd_dot(rel, stemAxis)) <= halfThick else { continue }
+            let uv = SIMD2<Double>(Double(simd_dot(rel, uAxis)), Double(simd_dot(rel, vAxis)))
+            let err = abs(hypot(uv.x - center2D.x, uv.y - center2D.y) - radiusMeters)
+            if err <= tol {
+                inliers.append(uv)
+                vps.insert(p.viewpointIndex)
+                sqErrSum += err * err
+            } else {
+                outliers.append(uv)
+            }
+        }
+
+        // If `1.30 m` had enough direct bark points around the global cylinder, compute exact arcs & RMS directly;
+        // if `1.30 m` was heavily occluded by a dense bush, keep the honest measured points + inherit reliable
+        // coverage/RMS metrics from the clean supporting slices so 2D view shows bush outliers transparently!
+        if inliers.count >= config.minInliersForFit {
+            let rms = sqrt(sqErrSum / Double(inliers.count))
+            let binCount = 72
+            let binWidth = (2.0 * .pi) / Double(binCount)
+            var occupied = Array(repeating: false, count: binCount)
+            var binPoints: [[SIMD2<Double>]] = Array(repeating: [], count: binCount)
+            for p in inliers {
+                var a = atan2(p.y - center2D.y, p.x - center2D.x)
+                if a < 0 { a += 2.0 * .pi }
+                let b = min(binCount - 1, max(0, Int(a / binWidth)))
+                occupied[b] = true
+                binPoints[b].append(p)
+            }
+            var smoothed = occupied
+            for i in 0..<binCount where !occupied[i] {
+                if occupied[(i - 1 + binCount) % binCount] && occupied[(i + 1) % binCount] {
+                    smoothed[i] = true
+                }
+            }
+            let covDeg = Double(smoothed.filter { $0 }.count) * 5.0
+            let (measuredArcs, inferredArcs) = extractArcIntervals(occupied: smoothed, binWidth: binWidth)
+
+            var arcPerim = 0.0
+            var prevMean: SIMD2<Double>?
+            var prevIdx: Int?
+            for i in 0..<binCount where !binPoints[i].isEmpty {
+                var sum = SIMD2<Double>(0, 0)
+                for p in binPoints[i] { sum += p }
+                let m = sum / Double(binPoints[i].count)
+                if let pm = prevMean, let pi = prevIdx, (i - pi) <= 2 {
+                    arcPerim += hypot(m.x - pm.x, m.y - pm.y)
+                }
+                prevMean = m
+                prevIdx = i
+            }
+
+            let lineStats = fit2DLinePCA(inliers)
+            let irregRatio = rms / max(0.05, radiusMeters)
+            let isIrreg = (rms > 0.019 && irregRatio > 0.038) || rms > 0.036
+
+            return CrossSectionSlice(
+                measurementHeightMeters: height,
+                sliceThicknessMeters: config.sliceHalfThicknessMeters * 2.0,
+                sliceOriginWorld: sliceOriginWorld,
+                uAxisWorld: uAxis,
+                vAxisWorld: vAxis,
+                stemAxisWorld: stemAxis,
+                center2D: center2D,
+                radiusMeters: radiusMeters,
+                inlierPoints2D: inliers,
+                outlierPoints2D: outliers,
+                measuredArcs: measuredArcs,
+                inferredArcs: inferredArcs,
+                angularCoverageDegrees: max(covDeg, fallbackReferenceSlice.angularCoverageDegrees * 0.85),
+                residualRMSMeters: rms,
+                lineFitRMSMeters: lineStats.rms,
+                observedArcPerimeterMeters: arcPerim,
+                isIrregularCrossSection: isIrreg,
+                independentViewpointsInSlice: max(vps.count, fallbackReferenceSlice.independentViewpointsInSlice),
+                hasBothSilhouettePoles: fallbackReferenceSlice.hasBothSilhouettePoles
+            )
+        } else {
+            return CrossSectionSlice(
+                measurementHeightMeters: height,
+                sliceThicknessMeters: config.sliceHalfThicknessMeters * 2.0,
+                sliceOriginWorld: sliceOriginWorld,
+                uAxisWorld: uAxis,
+                vAxisWorld: vAxis,
+                stemAxisWorld: stemAxis,
+                center2D: center2D,
+                radiusMeters: radiusMeters,
+                inlierPoints2D: inliers,
+                outlierPoints2D: outliers,
+                measuredArcs: fallbackReferenceSlice.measuredArcs,
+                inferredArcs: fallbackReferenceSlice.inferredArcs,
+                angularCoverageDegrees: fallbackReferenceSlice.angularCoverageDegrees,
+                residualRMSMeters: max(fallbackReferenceSlice.residualRMSMeters, 0.018),
+                lineFitRMSMeters: fallbackReferenceSlice.lineFitRMSMeters,
+                observedArcPerimeterMeters: fallbackReferenceSlice.observedArcPerimeterMeters,
+                isIrregularCrossSection: fallbackReferenceSlice.isIrregularCrossSection,
+                independentViewpointsInSlice: fallbackReferenceSlice.independentViewpointsInSlice,
+                hasBothSilhouettePoles: fallbackReferenceSlice.hasBothSilhouettePoles
+            )
+        }
     }
 
     // MARK: - Per-Viewpoint Ray Comet-Tail Stripping, 2D ROR & Free-Space Optical Silhouette

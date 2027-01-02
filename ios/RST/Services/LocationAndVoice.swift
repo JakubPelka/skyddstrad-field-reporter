@@ -9,6 +9,7 @@ import Speech
 final class RSTLocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     private let manager = CLLocationManager()
     @Published private(set) var currentLocation: CLLocation?
+    @Published private(set) var currentHeadingDegrees: Double?
     @Published private(set) var isTracking: Bool = false
     @Published private(set) var authorizationStatus: CLAuthorizationStatus = .notDetermined
 
@@ -48,6 +49,20 @@ final class RSTLocationManager: NSObject, ObservableObject, CLLocationManagerDel
     func stopTracking() {
         manager.stopUpdatingLocation()
         isTracking = false
+    }
+
+    func startHeadingUpdates() {
+        requestPermission()
+        guard CLLocationManager.headingAvailable() else { return }
+        manager.headingFilter = 2
+        manager.startUpdatingHeading()
+        if currentLocation == nil || abs(currentLocation?.timestamp.timeIntervalSinceNow ?? 999) > 15 {
+            manager.requestLocation()
+        }
+    }
+
+    func stopHeadingUpdates() {
+        manager.stopUpdatingHeading()
     }
 
     /// Acquires a fresh GPS fix (rejecting stale cached fixes older than 12s) for locking a tree point.
@@ -104,6 +119,14 @@ final class RSTLocationManager: NSObject, ObservableObject, CLLocationManagerDel
             if !self.oneShotContinuations.isEmpty && abs(latest.timestamp.timeIntervalSinceNow) <= 12 && latest.horizontalAccuracy <= 30 {
                 self.finishOneShot(with: latest, keepTracking: self.isTracking)
             }
+        }
+    }
+
+    nonisolated func locationManager(_ manager: CLLocationManager, didUpdateHeading newHeading: CLHeading) {
+        let deg = newHeading.trueHeading >= 0 ? newHeading.trueHeading : newHeading.magneticHeading
+        guard deg >= 0 && deg <= 360 else { return }
+        Task { @MainActor in
+            self.currentHeadingDegrees = deg
         }
     }
 

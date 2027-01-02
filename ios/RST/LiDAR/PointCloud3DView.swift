@@ -11,11 +11,56 @@ enum PointCloudColorMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+/// Seamless in-place switcher between 3D point cloud and 2D transverse cross-section slice
+/// (no need to dismiss and reopen sheets when hopping between 3D ↔ 2D).
+enum LiDARInspectorMode {
+    case slice2D
+    case pointCloud3D
+}
+
+struct LiDARScanInspectorSheet: View {
+    let scan: CompletedLiDARScan
+    let sessionCache: ScanSessionCache
+    let existingLASURL: URL?
+    @State private var mode: LiDARInspectorMode
+
+    init(
+        scan: CompletedLiDARScan,
+        sessionCache: ScanSessionCache,
+        initialMode: LiDARInspectorMode = .pointCloud3D,
+        existingLASURL: URL? = nil
+    ) {
+        self.scan = scan
+        self.sessionCache = sessionCache
+        self.existingLASURL = existingLASURL
+        _mode = State(initialValue: initialMode)
+    }
+
+    var body: some View {
+        switch mode {
+        case .pointCloud3D:
+            PointCloud3DView(
+                scan: scan,
+                sessionCache: sessionCache,
+                existingLASURL: existingLASURL,
+                onOpen2D: { mode = .slice2D }
+            )
+        case .slice2D:
+            CrossSection2DView(
+                scan: scan,
+                sessionCache: sessionCache,
+                onOpen3D: { mode = .pointCloud3D }
+            )
+        }
+    }
+}
+
 /// On-demand interactive 3D point-cloud + fitted virtual cylinder + exact 2D slice plane viewer (Issue #8 §3).
 /// Consumes the EXACT same measured cloud, fitted stem axis/cylinder, and measurement height as `CrossSection2DView`.
 struct PointCloud3DView: View {
     let scan: CompletedLiDARScan
     let sessionCache: ScanSessionCache
+    let onOpen2D: (() -> Void)?
     @Environment(\.dismiss) private var dismiss
 
     @State private var showPointCloud = true
@@ -30,14 +75,21 @@ struct PointCloud3DView: View {
     private let stemPointCount: Int
     private let groundPointCount: Int
 
-    init(scan: CompletedLiDARScan, sessionCache: ScanSessionCache) {
+    init(
+        scan: CompletedLiDARScan,
+        sessionCache: ScanSessionCache,
+        existingLASURL: URL? = nil,
+        onOpen2D: (() -> Void)? = nil
+    ) {
         self.scan = scan
         self.sessionCache = sessionCache
+        self.onOpen2D = onOpen2D
         let rgb = scan.measuredPoints.contains(where: \.hasColor)
         self.hasRGBColors = rgb
         self.stemPointCount = scan.measuredPoints.reduce(0) { $0 + ($1.classification == .stem ? 1 : 0) }
         self.groundPointCount = scan.measuredPoints.reduce(0) { $0 + ($1.classification == .ground ? 1 : 0) }
         _colorMode = State(initialValue: rgb ? .rgb : .classification)
+        _lasURL = State(initialValue: existingLASURL)
     }
 
     var body: some View {
@@ -140,8 +192,17 @@ struct PointCloud3DView: View {
             .navigationTitle("3D Punktmoln & Cylinder")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
+                ToolbarItem(placement: .cancellationAction) {
                     Button("Stäng") { dismiss() }
+                }
+                if let onOpen2D {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button {
+                            onOpen2D()
+                        } label: {
+                            Label("2D Snitt", systemImage: "circle.dashed")
+                        }
+                    }
                 }
             }
         }

@@ -15,6 +15,14 @@ struct FieldCaptureView: View {
     @State private var showLiDARScanner = false
     @State private var showLastScan2D = false
     @State private var showLastScan3D = false
+    @State private var circumferenceInput = ""
+    @State private var diameterInput = ""
+    @FocusState private var focusedSizeField: SizeField?
+
+    private enum SizeField {
+        case circumference
+        case diameter
+    }
 
     private var lockedCoordinate: CLLocationCoordinate2D? {
         guard let lat = model.currentDraft.latitude, let lon = model.currentDraft.longitude else { return nil }
@@ -80,6 +88,7 @@ struct FieldCaptureView: View {
             .fullScreenCover(isPresented: $showLiDARScanner) {
                 LiDARScannerView(
                     sessionCache: model.scanSessionCache,
+                    locationManager: model.locationManager,
                     minFilterEnabled: $model.lidarMinFilterEnabled,
                     minFilterDiameterCm: $model.lidarMinFilterDiameterCm,
                     onCommitCircumference: { scan in
@@ -93,21 +102,30 @@ struct FieldCaptureView: View {
             }
             .sheet(isPresented: $showLastScan2D) {
                 if let scan = model.lastCompletedLiDARScan {
-                    CrossSection2DView(scan: scan, sessionCache: model.scanSessionCache) {
-                        showLastScan2D = false
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                            showLastScan3D = true
-                        }
-                    }
+                    LiDARScanInspectorSheet(scan: scan, sessionCache: model.scanSessionCache, initialMode: .slice2D)
                 }
             }
             .sheet(isPresented: $showLastScan3D) {
                 if let scan = model.lastCompletedLiDARScan {
-                    PointCloud3DView(scan: scan, sessionCache: model.scanSessionCache)
+                    LiDARScanInspectorSheet(scan: scan, sessionCache: model.scanSessionCache, initialMode: .pointCloud3D)
                 }
             }
             .onAppear {
                 cameraPosition = .region(model.mapRegion)
+                syncSizeFieldsFromModel()
+            }
+            .onChange(of: model.currentDraft.stemCircumferenceCm) { _, _ in
+                if focusedSizeField == nil {
+                    syncSizeFieldsFromModel()
+                }
+            }
+            .onChange(of: model.lastCompletedLiDARScan?.id) { _, _ in
+                focusedSizeField = nil
+                syncSizeFieldsFromModel()
+            }
+            .onChange(of: model.currentDraft.id) { _, _ in
+                focusedSizeField = nil
+                syncSizeFieldsFromModel()
             }
             .onChange(of: model.currentDraft.latitude) { _, _ in
                 if let coord = lockedCoordinate {
@@ -423,28 +441,86 @@ struct FieldCaptureView: View {
                 }
             }
 
-            // Stem Circumference (with on-device LiDAR measurement button!) & Vitality
+            // Stem Circumference & Stem Diameter (2-way auto-calculated + on-device LiDAR button!)
             let isTreeMissing = (model.currentDraft.treeStatus == "Träd saknas")
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(isTreeMissing ? "Stamomkrets (valfri)" : "Stamomkrets (cm) *")
-                        .font(.caption.weight(.semibold))
-                    HStack(spacing: 6) {
-                        TextField("t.ex. 340", value: $model.currentDraft.stemCircumferenceCm, format: .number)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .bottom, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(isTreeMissing ? "Stamomkrets (cm)" : "Stamomkrets (cm) *")
+                            .font(.caption.weight(.semibold))
+                        TextField("t.ex. 340", text: $circumferenceInput)
                             .keyboardType(.numberPad)
                             .textFieldStyle(.roundedBorder)
-                        Button {
-                            showLiDARScanner = true
-                        } label: {
-                            Label("LiDAR", systemImage: "viewfinder")
-                                .font(.caption.weight(.semibold))
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(Color(red: 0.13, green: 0.42, blue: 0.27))
-                        .disabled(isTreeMissing)
-                        .accessibilityLabel("Mät stamomkrets med LiDAR")
+                            .disabled(isTreeMissing)
+                            .focused($focusedSizeField, equals: .circumference)
+                            .onChange(of: circumferenceInput) { _, newValue in
+                                guard focusedSizeField == .circumference else { return }
+                                handleCircumferenceEdited(newValue)
+                            }
                     }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Stamdiameter (cm)")
+                            .font(.caption.weight(.semibold))
+                        TextField("t.ex. 108", text: $diameterInput)
+                            .keyboardType(.decimalPad)
+                            .textFieldStyle(.roundedBorder)
+                            .disabled(isTreeMissing)
+                            .focused($focusedSizeField, equals: .diameter)
+                            .onChange(of: diameterInput) { _, newValue in
+                                guard focusedSizeField == .diameter else { return }
+                                handleDiameterEdited(newValue)
+                            }
+                    }
+
+                    Button {
+                        focusedSizeField = nil
+                        showLiDARScanner = true
+                    } label: {
+                        Label("LiDAR", systemImage: "viewfinder")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Color(red: 0.13, green: 0.42, blue: 0.27))
+                    .disabled(isTreeMissing)
+                    .accessibilityLabel("Mät stamomkrets och diameter med LiDAR")
                 }
+
+                Text("Ange måttbandets omkrets eller klavens diameter – det andra fältet räknas om automatiskt (omkrets = π × diameter).")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+
+                // Optional on-demand review strip for the last completed LiDAR scan
+                if let lastScan = model.lastCompletedLiDARScan, let circ = lastScan.fit.roundedCircumferenceCm {
+                    let diamText = lastScan.fit.diameterCm.map { String(format: " (Ø %.1f cm)", $0).replacingOccurrences(of: ".", with: ",") } ?? ""
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "viewfinder.circle.fill")
+                                .foregroundStyle(Color.accentColor)
+                            Text("Senaste LiDAR: \(circ) cm\(diamText)" + (lastScan.fit.uncertaintyCm.map { " ±\(Int($0.rounded())) cm" } ?? "") + " · \(lastScan.fit.quality.rawValue)")
+                                .font(.caption2.weight(.semibold))
+                            Spacer()
+                            Button("2D Snitt") { showLastScan2D = true }
+                                .font(.caption2.weight(.semibold))
+                            Button("3D") { showLastScan3D = true }
+                                .font(.caption2.weight(.semibold))
+                        }
+                        if let sstWarn = lastScan.fit.sstThresholdWarning {
+                            Text(sstWarn)
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                        }
+                        if let irreg = lastScan.fit.irregularityNote {
+                            Text(irreg)
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                    .padding(8)
+                    .background(Color.accentColor.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
+                }
+
+                // Vitality on its own dedicated line
                 VStack(alignment: .leading, spacing: 4) {
                     Text(isTreeMissing || model.currentDraft.treeStatus != "Levande" ? "Vitalitet (valfri)" : "Vitalitet (%) *")
                         .font(.caption.weight(.semibold))
@@ -453,36 +529,6 @@ struct FieldCaptureView: View {
                         .textFieldStyle(.roundedBorder)
                         .disabled(isTreeMissing)
                 }
-                .frame(width: 96)
-            }
-
-            // Optional on-demand review strip for the last completed LiDAR scan
-            if let lastScan = model.lastCompletedLiDARScan, let circ = lastScan.fit.roundedCircumferenceCm {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "viewfinder.circle.fill")
-                            .foregroundStyle(Color.accentColor)
-                        Text("Senaste LiDAR: \(circ) cm" + (lastScan.fit.uncertaintyCm.map { " ±\(Int($0.rounded())) cm" } ?? "") + " · \(lastScan.fit.quality.rawValue)")
-                            .font(.caption2.weight(.semibold))
-                        Spacer()
-                        Button("2D Snitt") { showLastScan2D = true }
-                            .font(.caption2.weight(.semibold))
-                        Button("3D") { showLastScan3D = true }
-                            .font(.caption2.weight(.semibold))
-                    }
-                    if let sstWarn = lastScan.fit.sstThresholdWarning {
-                        Text(sstWarn)
-                            .font(.caption2)
-                            .foregroundStyle(.orange)
-                    }
-                    if let irreg = lastScan.fit.irregularityNote {
-                        Text(irreg)
-                            .font(.caption2)
-                            .foregroundStyle(.orange)
-                    }
-                }
-                .padding(8)
-                .background(Color.accentColor.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
             }
 
             // Core Pickers from form-values.json
@@ -612,6 +658,58 @@ struct FieldCaptureView: View {
     }
 
     // MARK: - Helpers
+
+    private func syncSizeFieldsFromModel() {
+        if let circ = model.currentDraft.stemCircumferenceCm, circ > 0 {
+            circumferenceInput = "\(circ)"
+            // If this exact circumference came from the latest LiDAR scan, show its exact Ø to 1 decimal;
+            // otherwise compute Ø = omkrets / π cleanly.
+            if let scan = model.lastCompletedLiDARScan,
+               scan.fit.roundedCircumferenceCm == circ,
+               let exactDiam = scan.fit.diameterCm {
+                diameterInput = Self.formatDiameter(exactDiam)
+            } else {
+                diameterInput = Self.formatDiameter(Double(circ) / .pi)
+            }
+        } else {
+            circumferenceInput = ""
+            diameterInput = ""
+        }
+    }
+
+    private func handleCircumferenceEdited(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            model.currentDraft.stemCircumferenceCm = nil
+            diameterInput = ""
+            return
+        }
+        let normalized = trimmed.replacingOccurrences(of: ",", with: ".")
+        if let val = Double(normalized), val > 0 {
+            let cm = Int(val.rounded())
+            model.currentDraft.stemCircumferenceCm = cm
+            diameterInput = Self.formatDiameter(Double(cm) / .pi)
+        }
+    }
+
+    private func handleDiameterEdited(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            model.currentDraft.stemCircumferenceCm = nil
+            circumferenceInput = ""
+            return
+        }
+        let normalized = trimmed.replacingOccurrences(of: ",", with: ".")
+        if let diam = Double(normalized), diam > 0 {
+            let cm = Int((diam * .pi).rounded())
+            model.currentDraft.stemCircumferenceCm = cm
+            circumferenceInput = "\(cm)"
+        }
+    }
+
+    private static func formatDiameter(_ cm: Double) -> String {
+        String(format: "%.1f", cm).replacingOccurrences(of: ".", with: ",")
+    }
 
     private var formattedCoordinateSummary: String {
         guard let lat = model.currentDraft.latitude, let lon = model.currentDraft.longitude else {

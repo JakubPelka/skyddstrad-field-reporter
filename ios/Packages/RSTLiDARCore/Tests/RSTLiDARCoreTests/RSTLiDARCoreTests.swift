@@ -914,4 +914,315 @@ final class RSTLiDARCoreTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: activeLAS.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: userExportURL.path))
     }
+
+    // MARK: - Stage D (Build 25): RGB+LiDAR Optical Fusion, 0.8–2.0 m Multi-Height Taper, & Field Telemetry
+
+    func testRGBWidthPlusLiDARCenterDepthFusionAnchorsStraightOnNoisyScan() throws {
+        // Synthetic Ø 80 cm (R = 0.40 m) trunk centered at (0, 0, -2.60) -> d_front = 2.20 m, sin(α) = 0.40/2.60 = 0.15385 -> α = 8.85°
+        let camPos = SIMD3<Float>(0, 1.30, 0)
+        let trueR = 0.40
+        let trueCenterDist = 2.60
+        let trueAlpha = asin(trueR / trueCenterDist)
+        let heights: [Double] = [1.05, 1.13, 1.21, 1.30, 1.38, 1.46, 1.55]
+
+        var bands: [RGBHorizontalBand] = []
+        for (bandIdx, h) in heights.enumerated() {
+            let centerRay = simd_normalize(SIMD3<Float>(0, Float(h - 1.30), -Float(trueCenterDist)))
+            let rightAxis = SIMD3<Float>(1, 0, 0)
+            var samples: [RGBProfileSample] = []
+            let n = 180
+            let halfSpan = 24.0 * .pi / 180.0
+            for i in 0..<n {
+                let ang = -halfSpan + (Double(i) / Double(n - 1)) * (2.0 * halfSpan)
+                // Inject a protruding twig on band #1 right side so vertical consistency MUST reject that band!
+                let rightEdge = bandIdx == 1 ? (trueAlpha + 0.09) : trueAlpha
+                let onBark = ang >= -trueAlpha && ang <= rightEdge
+                let luma: Float = onBark ? (70.0 + Float((i * 7) % 11)) : 208.0
+                let cb: Float = onBark ? -9.0 : 16.0
+                let cr: Float = onBark ? 13.0 : -14.0
+
+                // Simulate realistic raw LiDAR depth: accurate in middle 40%, noisy/smeared near edges, far background outside
+                let depth: Float
+                if onBark {
+                    let fracFromCenter = abs(ang) / max(1e-4, trueAlpha)
+                    if fracFromCenter <= 0.45 {
+                        // Clean center-bark front depth
+                        depth = Float(trueCenterDist - trueR * cos(ang * 3.0))
+                    } else {
+                        // Edge smear / grazing noise
+                        depth = Float(trueCenterDist - trueR * 0.4 + 0.22 * fracFromCenter)
+                    }
+                } else {
+                    depth = 4.95 // distant meadow/sky background (> dCore + 0.50 m)
+                }
+                samples.append(RGBProfileSample(
+                    angleRad: ang,
+                    luma: luma,
+                    cb: cb,
+                    cr: cr,
+                    depthMeters: depth,
+                    confidence: .high
+                ))
+            }
+            bands.append(RGBHorizontalBand(
+                heightMeters: h,
+                centerRayWorld: centerRay,
+                rightAxisWorld: rightAxis,
+                samples: samples
+            ))
+        }
+
+        let obs = try XCTUnwrap(RGBTrunkSilhouetteEstimator.estimate(bands: bands, cameraPositionWorld: camPos))
+        XCTAssertTrue(obs.bothEdgesDepthVerified)
+        XCTAssertGreaterThanOrEqual(obs.consistentBandCount, 5)
+        XCTAssertGreaterThanOrEqual(obs.confidence, 0.70)
+        XCTAssertEqual(obs.estimatedDiameterCm, 80.0, accuracy: 5.0)
+
+        // Fuse RGB observation with a noisy straight-on 1-viewpoint LiDAR cloud (+ depth jitter & edge comet tails)
+        let base = SIMD3<Float>(0, 0, -Float(trueCenterDist))
+        var cloud = makeGroundPoints(centerXZ: SIMD2(0, -Float(trueCenterDist)), radius: 2.0)
+        cloud += makeCylinderPoints(
+            base: base,
+            radiusAtHeight: { _ in trueR },
+            heightRange: 0.25...2.20,
+            heightStep: 0.025,
+            angleRangeDeg: -58...58,
+            angleStepDeg: 2.5,
+            radialNoise: { h, rad in 0.032 * sin(h * 15.0 + rad * 5.0) },
+            viewpointCount: 1
+        )
+        // Add 40 cm rear depth-bleed tails on both sides
+        var hh: Float = 0.30
+        while hh <= 2.10 {
+            var tz: Float = 0.08
+            while tz <= 0.42 {
+                cloud.append(MeasuredPoint(position: SIMD3(-Float(trueR) * 0.90, hh, -Float(trueCenterDist) - tz), confidence: .high, viewpointIndex: 0))
+                cloud.append(MeasuredPoint(position: SIMD3(Float(trueR) * 0.90, hh, -Float(trueCenterDist) - tz), confidence: .high, viewpointIndex: 0))
+                tz += 0.05
+            }
+            hh += 0.04
+        }
+
+        let fit = TrunkFittingEngine.fit(
+            points: cloud,
+            targetRayOrigin: camPos,
+            targetRayDirection: SIMD3(0, 0, -1),
+            cameraPositions: [camPos],
+            rgbObservation: obs,
+            heightMode: .dbh130cm
+        )
+
+        XCTAssertTrue(fit.isValid, "RGB+LiDAR fused straight-on scan must succeed cleanly")
+        XCTAssertEqual(try XCTUnwrap(fit.diameterCm), 80.0, accuracy: 5.0)
+        XCTAssertEqual(fit.rgbObservation, obs)
+    }
+
+    func testMultiHeightGlobalStemFitRecoversExactDBHWhenDenseBushOccludes130cm() throws {
+        // Trunk with gentle natural taper: R(h) = 0.43 - 0.02 * (h - 1.30) -> exact DBH at 1.30 m = Ø 86.0 cm!
+        // Remove clean bark at 1.24..1.36 m and inject a dense irregular bush blob right at 1.30 m!
+        let base = SIMD3<Float>(0, 0, -2.6)
+        var cloud = makeGroundPoints(centerXZ: SIMD2(0, -2.6), radius: 2.2)
+
+        // Clean trunk below (0.25..1.22 m) and above (1.38..2.20 m) the bush occlusion
+        let taperRadius: (Double) -> Double = { h in 0.43 - 0.02 * (h - 1.30) }
+        cloud += makeCylinderPoints(
+            base: base,
+            radiusAtHeight: taperRadius,
+            heightRange: 0.25...1.22,
+            heightStep: 0.025,
+            angleRangeDeg: -105...105,
+            angleStepDeg: 4.0,
+            viewpointCount: 3
+        )
+        cloud += makeCylinderPoints(
+            base: base,
+            radiusAtHeight: taperRadius,
+            heightRange: 1.38...2.20,
+            heightStep: 0.025,
+            angleRangeDeg: -105...105,
+            angleStepDeg: 4.0,
+            viewpointCount: 3
+        )
+
+        // Dense chaotic bush cluster right across 1.24..1.36 m in front of & beside the trunk
+        for i in 0..<90 {
+            let bx = Float((i % 15) - 7) * 0.07
+            let by = Float(1.24 + Double((i / 15) % 6) * 0.022)
+            let bz = Float(-1.95 - Double(i % 5) * 0.08)
+            cloud.append(MeasuredPoint(position: SIMD3(bx, by, bz), confidence: .high, viewpointIndex: 0))
+        }
+
+        let cams = [SIMD3<Float>(-0.9, 1.3, -0.2), SIMD3<Float>(0.0, 1.3, 0.0), SIMD3<Float>(0.9, 1.3, -0.2)]
+        let fit = TrunkFittingEngine.fit(
+            points: cloud,
+            targetRayOrigin: SIMD3(0, 1.3, 0),
+            targetRayDirection: SIMD3(0, 0, -1),
+            cameraPositions: cams,
+            heightMode: .dbh130cm
+        )
+
+        XCTAssertTrue(fit.isValid, "Multi-height global taper fit (0.80–2.00 m) must recover DBH even when a dense bush occludes 1.30 m!")
+        XCTAssertEqual(try XCTUnwrap(fit.actualMeasurementHeightMeters), 1.30, accuracy: 0.02)
+        XCTAssertEqual(try XCTUnwrap(fit.diameterCm), 86.0, accuracy: 5.0)
+    }
+
+    func testFieldTelemetryMetadataJSONRoundTripPreservesGPSAzimuthAndRGB() throws {
+        var cloud = makeGroundPoints(centerXZ: SIMD2(0, -2.5))
+        cloud += makeCylinderPoints(base: SIMD3(0, 0, -2.5), radiusAtHeight: { _ in 0.40 }, viewpointCount: 4)
+        let fit = TrunkFittingEngine.fit(
+            points: cloud,
+            targetRayOrigin: SIMD3(0, 1.3, 0),
+            targetRayDirection: SIMD3(0, 0, -1),
+            heightMode: .dbh130cm
+        )
+        XCTAssertTrue(fit.isValid)
+
+        let telemetry = LASWriter.FieldTelemetry(
+            latitude: 56.71824,
+            longitude: 13.12921,
+            gpsAccuracyMeters: 5.0,
+            cameraAzimuthDegrees: 142.5,
+            cameraDistanceToTrunkMeters: 2.65,
+            rgbSilhouetteDiameterCm: 79.4,
+            rgbSilhouetteConfidence: 0.86,
+            rgbEdgeSpanDegrees: 16.4
+        )
+        let jsonData = try LASWriter.encodeMetadataJSON(fit: fit, pointCount: cloud.count, telemetry: telemetry)
+        let decoded = try JSONDecoder().decode(LASWriter.MeasurementMetadata.self, from: jsonData)
+
+        XCTAssertEqual(try XCTUnwrap(decoded.latitude), 56.71824, accuracy: 1e-6)
+        XCTAssertEqual(try XCTUnwrap(decoded.longitude), 13.12921, accuracy: 1e-6)
+        XCTAssertEqual(try XCTUnwrap(decoded.gpsAccuracyMeters), 5.0, accuracy: 1e-4)
+        XCTAssertEqual(try XCTUnwrap(decoded.cameraAzimuthDegrees), 142.5, accuracy: 1e-4)
+        XCTAssertEqual(try XCTUnwrap(decoded.cameraDistanceToTrunkMeters), 2.65, accuracy: 1e-4)
+        XCTAssertEqual(try XCTUnwrap(decoded.rgbSilhouetteDiameterCm), 79.4, accuracy: 1e-4)
+        XCTAssertEqual(try XCTUnwrap(decoded.rgbSilhouetteConfidence), 0.86, accuracy: 1e-4)
+        XCTAssertEqual(try XCTUnwrap(decoded.rgbEdgeSpanDegrees), 16.4, accuracy: 1e-4)
+        XCTAssertNotNil(decoded.stemTiltDegrees)
+
+        // Legacy metadata JSON without telemetry fields must still decode cleanly!
+        let legacyJSON = """
+        {
+          "actualMeasurementHeightMeters": 1.3,
+          "angularCoverageDegrees": 150,
+          "capturedAtISO8601": "2027-01-01T13:25:46Z",
+          "circumferenceCm": 148.4,
+          "confidencePercent": 62,
+          "coordinateFrame": "Local ARKit",
+          "diameterCm": 47.2,
+          "heightMode": "DBH 1,3 m",
+          "isIrregularCrossSection": false,
+          "note": "legacy",
+          "observedArcLengthCm": 51.5,
+          "pointCount": 191868,
+          "quality": "Bra",
+          "residualRMSCm": 1.8,
+          "uncertaintyCm": 9,
+          "units": "meters"
+        }
+        """.data(using: .utf8)!
+        let legacyDecoded = try JSONDecoder().decode(LASWriter.MeasurementMetadata.self, from: legacyJSON)
+        XCTAssertNil(legacyDecoded.latitude)
+        XCTAssertNil(legacyDecoded.cameraAzimuthDegrees)
+        XCTAssertNil(legacyDecoded.rgbSilhouetteDiameterCm)
+        XCTAssertEqual(legacyDecoded.diameterCm, 47.2)
+    }
+
+    // MARK: - Build 26: MLS Scan-to-Map Side-Step Drift Elimination & Single-Edge RGB Guard
+
+    func testAlignAndAppendEliminatesSideStepVIODriftWithoutBiasingRadius() throws {
+        var acc = VoxelPointAccumulator(voxelSizeMeters: 0.015, maxPoints: 100_000)
+        let center = SIMD3<Float>(0, 0, -2.6)
+        let trueRadius: Float = 0.42 // 84 cm Ø
+
+        // Frame 0: front vantage (-65° .. +65° facing camera at origin)
+        var frontBatch: [MeasuredPoint] = []
+        for h in stride(from: Float(0.3), through: Float(2.3), by: 0.03) {
+            for deg in stride(from: -65.0, through: 65.0, by: 2.5) {
+                let rad = Float(deg * .pi / 180.0)
+                // Camera is at +Z relative to center (0, 0, 0) -> front arc faces +Z
+                let x = center.x + trueRadius * sin(rad)
+                let z = center.z + trueRadius * cos(rad)
+                frontBatch.append(MeasuredPoint(position: SIMD3(x, h, z), confidence: .high, viewpointIndex: 0))
+            }
+        }
+        acc.append(frontBatch)
+
+        // Frame 1: user stepped right (-25° .. +100°), WITH synthetic ARKit VIO drift (+5.5 cm X, -4.0 cm Z)
+        let driftX: Float = 0.055
+        let driftZ: Float = -0.040
+        var sideBatch: [MeasuredPoint] = []
+        for h in stride(from: Float(0.3), through: Float(2.3), by: 0.03) {
+            for deg in stride(from: -25.0, through: 100.0, by: 2.5) {
+                let rad = Float(deg * .pi / 180.0)
+                let x = center.x + trueRadius * sin(rad) + driftX
+                let z = center.z + trueRadius * cos(rad) + driftZ
+                sideBatch.append(MeasuredPoint(position: SIMD3(x, h, z), confidence: .high, viewpointIndex: 1))
+            }
+        }
+
+        let appliedShift = acc.alignAndAppend(
+            sideBatch,
+            trunkCenterHint: SIMD3(center.x, 1.1, center.z),
+            groundYHint: 0.0,
+            trunkRadiusHint: trueRadius
+        )
+
+        // ICP must recover the opposite of the synthetic drift (-0.055, +0.040) within ~1.5 cm!
+        XCTAssertEqual(Double(appliedShift.x), Double(-driftX), accuracy: 0.015)
+        XCTAssertEqual(Double(appliedShift.y), Double(-driftZ), accuracy: 0.015)
+
+        // Merged cloud + ground must fit the true 84 cm diameter tightly with low RMS (no double-wall!)
+        var fullCloud = makeGroundPoints(centerXZ: SIMD2(center.x, center.z))
+        fullCloud += acc.allMeasuredPoints()
+        let fit = TrunkFittingEngine.fit(
+            points: fullCloud,
+            targetRayOrigin: SIMD3(0, 1.3, 0),
+            targetRayDirection: SIMD3(0, 0, -1),
+            cameraPositions: [SIMD3(0, 1.3, 0), SIMD3(1.1, 1.3, -0.3)],
+            heightMode: .dbh130cm
+        )
+        XCTAssertTrue(fit.isValid)
+        XCTAssertEqual(try XCTUnwrap(fit.diameterCm), 84.0, accuracy: 2.5)
+        XCTAssertLessThan(try XCTUnwrap(fit.residualRMSCm), 1.8)
+    }
+
+    func testApplyWorldTransformShiftsVoxelsAndViewpointsRigidly() {
+        var acc = VoxelPointAccumulator(voxelSizeMeters: 0.02, maxPoints: 10_000)
+        _ = acc.registerViewpoint(cameraPosition: SIMD3(0, 1.3, 0))
+        acc.append([
+            MeasuredPoint(position: SIMD3(0, 1.0, -2.0), confidence: .high, viewpointIndex: 0),
+            MeasuredPoint(position: SIMD3(0.2, 1.2, -2.0), confidence: .high, viewpointIndex: 0)
+        ])
+
+        var delta = matrix_identity_float4x4
+        delta.columns.3 = SIMD4<Float>(0.10, 0.0, -0.05, 1.0)
+        acc.applyWorldTransform(delta)
+
+        let pts = acc.allMeasuredPoints()
+        XCTAssertEqual(pts.count, 2)
+        XCTAssertTrue(pts.contains { abs($0.position.x - 0.10) < 1e-4 && abs($0.position.z - (-2.05)) < 1e-4 })
+        let vps = acc.allViewpointPositions()
+        XCTAssertEqual(vps.count, 1)
+        XCTAssertEqual(vps[0].x, 0.10, accuracy: 1e-4)
+        XCTAssertEqual(vps[0].z, -0.05, accuracy: 1e-4)
+    }
+
+    func testUnverifiedSingleEdgeRGBObservationNeverInflatesConfidenceOrFit() {
+        let obs1 = RGBTrunkObservation(
+            cameraPositionWorld: SIMD3(0, 1.3, 0),
+            centerRayWorld: SIMD3(0, 0, -1),
+            frontDepthMeters: 2.6,
+            halfAngleRadians: 0.25,
+            estimatedRadiusMeters: 0.85, // inflated because bush touched one side
+            estimatedCenterWorld: SIMD3(0, 1.3, -3.45),
+            confidence: 0.40,
+            consistentBandCount: 5,
+            bothEdgesDepthVerified: false
+        )
+        let fused = RGBTrunkSilhouetteEstimator.fuseTemporalObservations([obs1, obs1, obs1, obs1, obs1])
+        XCTAssertNotNil(fused)
+        XCTAssertFalse(fused!.bothEdgesDepthVerified)
+        XCTAssertLessThanOrEqual(fused!.confidence, 0.42 + 1e-6)
+    }
 }

@@ -38,7 +38,8 @@ struct DraftsExportView: View {
                                             Text(draft.species)
                                                 .font(.headline)
                                             if let circ = draft.stemCircumferenceCm {
-                                                Text("· \(circ) cm")
+                                                let diam = Int((Double(circ) / .pi).rounded())
+                                                Text("· \(circ) cm (Ø \(diam))")
                                                     .font(.subheadline)
                                                     .foregroundStyle(.secondary)
                                             }

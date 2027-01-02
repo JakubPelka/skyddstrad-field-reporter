@@ -5,7 +5,10 @@ struct RSTSettingsView: View {
     @State private var showTroubleshooting = false
     @State private var showClearConfirm = false
     @State private var backupURL: URL?
-    @State private var diagLASFiles: [URL] = []
+    @State private var diagEntries: [DiagnosticLiDARArchive.ArchivedScanSummary] = []
+    @State private var loadingEntryID: URL?
+    @State private var openedArchivedScan: (scan: CompletedLiDARScan, url: URL)?
+    @State private var loadErrorMessage: String?
 
     var body: some View {
         NavigationStack {
@@ -67,27 +70,7 @@ struct RSTSettingsView: View {
                         .font(.caption.monospacedDigit())
                 }
 
-                Section("Diagnostik (tillfällig för fälttest)") {
-                    Toggle("Behåll senaste \(DiagnosticLiDARArchive.maxRetainedScans) LiDAR-skanningar (LAS)", isOn: $model.diagnosticKeepLiDAR)
-                    Text("Sparar automatiskt LAS + metadata lokalt (även efter omstart) för felsökning i fält. Stäng av innan publik release.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-
-                    LabeledContent("Sparade diagnostik-LAS", value: "\(diagLASFiles.count) st")
-                        .font(.caption)
-
-                    if !diagLASFiles.isEmpty {
-                        ShareLink(items: diagLASFiles) {
-                            Label("Dela sparade diagnostik-LAS (\(diagLASFiles.count))", systemImage: "square.and.arrow.up")
-                        }
-                        Button(role: .destructive) {
-                            DiagnosticLiDARArchive.clearAll()
-                            diagLASFiles = []
-                        } label: {
-                            Label("Rensa diagnostik-LAS", systemImage: "trash")
-                        }
-                    }
-                }
+                diagnosticSection
 
                 Section("Säkerhetskopia & Rensning") {
                     if let backupURL {
@@ -132,7 +115,28 @@ struct RSTSettingsView: View {
             }
             .navigationTitle("Inställningar")
             .onAppear {
-                diagLASFiles = DiagnosticLiDARArchive.listLASFiles()
+                diagEntries = DiagnosticLiDARArchive.listEntries()
+            }
+            .sheet(isPresented: Binding(
+                get: { openedArchivedScan != nil },
+                set: { if !$0 { openedArchivedScan = nil } }
+            )) {
+                if let opened = openedArchivedScan {
+                    LiDARScanInspectorSheet(
+                        scan: opened.scan,
+                        sessionCache: model.scanSessionCache,
+                        initialMode: .pointCloud3D,
+                        existingLASURL: opened.url
+                    )
+                }
+            }
+            .alert("Kunde inte öppna LAS-fil", isPresented: Binding(
+                get: { loadErrorMessage != nil },
+                set: { if !$0 { loadErrorMessage = nil } }
+            )) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(loadErrorMessage ?? "")
             }
             .alert("Felsökning vid import i Artportalen", isPresented: $showTroubleshooting) {
                 Button("OK", role: .cancel) {}
@@ -148,9 +152,141 @@ struct RSTSettingsView: View {
         }
     }
 
+    @ViewBuilder
+    private var diagnosticSection: some View {
+        Section("Diagnostik (tillfällig för fälttest)") {
+            Toggle("Behåll senaste \(DiagnosticLiDARArchive.maxRetainedScans) LiDAR-skanningar (LAS)", isOn: $model.diagnosticKeepLiDAR)
+            Text("Sparar automatiskt LAS + metadata lokalt (även efter omstart). Tryck på en skanning nedan för att öppna den direkt i 3D-vyn (RGB / Klass).")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+
+            if diagEntries.isEmpty {
+                LabeledContent("Sparade diagnostik-LAS", value: "0 st")
+                    .font(.caption)
+            } else {
+                ForEach(diagEntries) { entry in
+                    diagnosticRow(entry)
+                }
+
+                ShareLink(items: diagEntries.map(\.lasURL)) {
+                    Label("Dela alla diagnostik-LAS (\(diagEntries.count))", systemImage: "square.and.arrow.up")
+                }
+                Button(role: .destructive) {
+                    DiagnosticLiDARArchive.clearAll()
+                    diagEntries = []
+                } label: {
+                    Label("Rensa alla diagnostik-LAS", systemImage: "trash")
+                }
+            }
+        }
+    }
+
+    private func diagnosticRow(_ entry: DiagnosticLiDARArchive.ArchivedScanSummary) -> some View {
+        let isSaved = entry.tag == "sparad"
+        let badgeColor: Color = isSaved ? .green : .orange
+        return Button {
+            openDiagnosticScan(entry)
+        } label: {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(Self.diagTimeFormatter.string(from: entry.capturedAt))
+                            .font(.subheadline.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(.primary)
+                        Text(entry.tag)
+                            .font(.caption2.weight(.medium))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(badgeColor.opacity(0.16), in: Capsule())
+                            .foregroundStyle(badgeColor)
+                    }
+                    Text(diagSubtitle(for: entry))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    if let tele = diagTelemetryLine(for: entry) {
+                        Text(tele)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.teal)
+                    }
+                }
+                Spacer()
+                if loadingEntryID == entry.id {
+                    ProgressView()
+                } else {
+                    Image(systemName: "cube.transparent")
+                        .font(.body)
+                        .foregroundStyle(.green)
+                }
+            }
+        }
+        .disabled(loadingEntryID != nil)
+        .swipeActions(edge: .trailing) {
+            Button(role: .destructive) {
+                DiagnosticLiDARArchive.deleteEntry(entry)
+                diagEntries = DiagnosticLiDARArchive.listEntries()
+            } label: {
+                Label("Ta bort", systemImage: "trash")
+            }
+        }
+    }
+
     private static var appBuildLabel: String {
         let short = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "?"
         let build = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? "?"
         return "\(short) (build \(build))"
+    }
+
+    private static let diagTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return f
+    }()
+
+    private func diagSubtitle(for entry: DiagnosticLiDARArchive.ArchivedScanSummary) -> String {
+        if let m = entry.metadata {
+            if let d = m.diameterCm, let c = m.circumferenceCm {
+                return "Ø \(Int(d.rounded())) cm · omkrets \(Int(c.rounded())) cm · \(Int(m.angularCoverageDegrees.rounded()))° · \(m.pointCount) pkt · \(entry.formattedSize)"
+            }
+            return "Ingen stam · \(m.pointCount) pkt · \(entry.formattedSize)"
+        }
+        return "\(entry.fileName) · \(entry.formattedSize)"
+    }
+
+    private func diagTelemetryLine(for entry: DiagnosticLiDARArchive.ArchivedScanSummary) -> String? {
+        guard let m = entry.metadata else { return nil }
+        var parts: [String] = []
+        if let az = m.cameraAzimuthDegrees {
+            parts.append("Az \(Int(az.rounded()))°")
+        }
+        if let dist = m.cameraDistanceToTrunkMeters {
+            parts.append(String(format: "%.1f m", dist))
+        }
+        if let rgbD = m.rgbSilhouetteDiameterCm, let rgbC = m.rgbSilhouetteConfidence {
+            parts.append("RGB Ø \(Int(rgbD.rounded())) cm (\(Int((rgbC * 100).rounded()))%)")
+        }
+        if let acc = m.gpsAccuracyMeters {
+            parts.append("GPS ±\(Int(acc.rounded())) m")
+        } else if m.latitude != nil {
+            parts.append("GPS OK")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    private func openDiagnosticScan(_ entry: DiagnosticLiDARArchive.ArchivedScanSummary) {
+        loadingEntryID = entry.id
+        Task {
+            do {
+                let scan = try await DiagnosticLiDARArchive.loadScanForViewer(entry: entry)
+                await MainActor.run {
+                    loadingEntryID = nil
+                    openedArchivedScan = (scan, entry.lasURL)
+                }
+            } catch {
+                await MainActor.run {
+                    loadingEntryID = nil
+                    loadErrorMessage = error.localizedDescription
+                }
+            }
+        }
     }
 }

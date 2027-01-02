@@ -21,6 +21,38 @@ public enum LASWriter {
     public static let pointRecordLengthFormat2: Int = 26
     public static let defaultScale: Double = 0.001 // 1 mm precision
 
+    /// Optional field telemetry captured alongside a LiDAR scan for tape-measure calibration & tree pairing.
+    public struct FieldTelemetry: Codable, Equatable, Sendable {
+        public let latitude: Double?
+        public let longitude: Double?
+        public let gpsAccuracyMeters: Double?
+        public let cameraAzimuthDegrees: Double?
+        public let cameraDistanceToTrunkMeters: Double?
+        public let rgbSilhouetteDiameterCm: Double?
+        public let rgbSilhouetteConfidence: Double?
+        public let rgbEdgeSpanDegrees: Double?
+
+        public init(
+            latitude: Double? = nil,
+            longitude: Double? = nil,
+            gpsAccuracyMeters: Double? = nil,
+            cameraAzimuthDegrees: Double? = nil,
+            cameraDistanceToTrunkMeters: Double? = nil,
+            rgbSilhouetteDiameterCm: Double? = nil,
+            rgbSilhouetteConfidence: Double? = nil,
+            rgbEdgeSpanDegrees: Double? = nil
+        ) {
+            self.latitude = latitude
+            self.longitude = longitude
+            self.gpsAccuracyMeters = gpsAccuracyMeters
+            self.cameraAzimuthDegrees = cameraAzimuthDegrees
+            self.cameraDistanceToTrunkMeters = cameraDistanceToTrunkMeters
+            self.rgbSilhouetteDiameterCm = rgbSilhouetteDiameterCm
+            self.rgbSilhouetteConfidence = rgbSilhouetteConfidence
+            self.rgbEdgeSpanDegrees = rgbEdgeSpanDegrees
+        }
+    }
+
     public struct MeasurementMetadata: Codable, Equatable, Sendable {
         public let coordinateFrame: String
         public let units: String
@@ -36,10 +68,24 @@ public enum LASWriter {
         public let confidencePercent: Int
         public let angularCoverageDegrees: Double
         public let residualRMSCm: Double?
+        public let stemTiltDegrees: Double?
         public let isIrregularCrossSection: Bool
+        public let latitude: Double?
+        public let longitude: Double?
+        public let gpsAccuracyMeters: Double?
+        public let cameraAzimuthDegrees: Double?
+        public let cameraDistanceToTrunkMeters: Double?
+        public let rgbSilhouetteDiameterCm: Double?
+        public let rgbSilhouetteConfidence: Double?
+        public let rgbEdgeSpanDegrees: Double?
         public let note: String
 
-        public init(fit: TrunkFitResult, pointCount: Int, capturedAt: Date = Date()) {
+        public init(
+            fit: TrunkFitResult,
+            pointCount: Int,
+            telemetry: FieldTelemetry? = nil,
+            capturedAt: Date = Date()
+        ) {
             let iso = ISO8601DateFormatter()
             self.coordinateFrame = "Local ARKit metric world frame (meters, Y-up, NOT georeferenced / no CRS)"
             self.units = "meters (LAS X/Y/Z), centimetres (diameter/circumference)"
@@ -55,7 +101,16 @@ public enum LASWriter {
             self.confidencePercent = fit.confidencePercent
             self.angularCoverageDegrees = fit.angularCoverageDegrees
             self.residualRMSCm = fit.residualRMSCm
+            self.stemTiltDegrees = fit.stemTiltDegrees
             self.isIrregularCrossSection = fit.isIrregularCrossSection
+            self.latitude = telemetry?.latitude
+            self.longitude = telemetry?.longitude
+            self.gpsAccuracyMeters = telemetry?.gpsAccuracyMeters
+            self.cameraAzimuthDegrees = telemetry?.cameraAzimuthDegrees
+            self.cameraDistanceToTrunkMeters = telemetry?.cameraDistanceToTrunkMeters
+            self.rgbSilhouetteDiameterCm = telemetry?.rgbSilhouetteDiameterCm
+            self.rgbSilhouetteConfidence = telemetry?.rgbSilhouetteConfidence
+            self.rgbEdgeSpanDegrees = telemetry?.rgbEdgeSpanDegrees
             self.note = "Actual measured LiDAR points only. Fitted cylinder and mathematically inferred arcs are excluded."
         }
     }
@@ -163,8 +218,13 @@ public enum LASWriter {
         return data
     }
 
-    public static func encodeMetadataJSON(fit: TrunkFitResult, pointCount: Int) throws -> Data {
-        let meta = MeasurementMetadata(fit: fit, pointCount: pointCount)
+    public static func encodeMetadataJSON(
+        fit: TrunkFitResult,
+        pointCount: Int,
+        telemetry: FieldTelemetry? = nil,
+        capturedAt: Date = Date()
+    ) throws -> Data {
+        let meta = MeasurementMetadata(fit: fit, pointCount: pointCount, telemetry: telemetry, capturedAt: capturedAt)
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         return try enc.encode(meta)

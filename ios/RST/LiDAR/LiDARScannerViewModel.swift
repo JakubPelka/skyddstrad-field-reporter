@@ -1,5 +1,6 @@
 import ARKit
 import AVFoundation
+import CoreLocation
 import Foundation
 import RSTLiDARCore
 import SceneKit
@@ -14,6 +15,7 @@ public struct CompletedLiDARScan: Identifiable, Sendable {
     public let fit: TrunkFitResult
     public let scanDurationSeconds: Double
     public let timeToFirstEstimateSeconds: Double?
+    public let telemetry: LASWriter.FieldTelemetry?
 
     public init(
         id: UUID = UUID(),
@@ -21,7 +23,8 @@ public struct CompletedLiDARScan: Identifiable, Sendable {
         measuredPoints: [MeasuredPoint],
         fit: TrunkFitResult,
         scanDurationSeconds: Double,
-        timeToFirstEstimateSeconds: Double?
+        timeToFirstEstimateSeconds: Double?,
+        telemetry: LASWriter.FieldTelemetry? = nil
     ) {
         self.id = id
         self.capturedAt = capturedAt
@@ -29,6 +32,7 @@ public struct CompletedLiDARScan: Identifiable, Sendable {
         self.fit = fit
         self.scanDurationSeconds = scanDurationSeconds
         self.timeToFirstEstimateSeconds = timeToFirstEstimateSeconds
+        self.telemetry = telemetry
     }
 }
 
@@ -41,6 +45,7 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
     @Published private(set) var trackingWarning: String?
     @Published private(set) var motionWarning: String?
     @Published private(set) var isMeshSLAMActive: Bool = false
+    @Published private(set) var latestRGBObservation: RGBTrunkObservation?
     @Published private(set) var currentFit: TrunkFitResult
     @Published private(set) var pointCount: Int = 0
     @Published private(set) var viewpointCount: Int = 0
@@ -75,8 +80,16 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
     private var lastFitTime: TimeInterval = 0
     private var lastPoseTimestamp: TimeInterval = 0
     private var lastCameraTransform: simd_float4x4?
+    private var lastFastMotionTimestamp: TimeInterval = 0
     private var trackingNormalSince: TimeInterval?
     private var lockedTargetAnchor: SIMD3<Float>?
+    private var latestGroundY: Float?
+    private var latestTrunkRadiusMeters: Float?
+    private var trunkARAnchorID: UUID?
+    private var lastTrunkAnchorTransform: simd_float4x4?
+    private var recentRGBObservations: [RGBTrunkObservation] = []
+    private var rgbAnchorCameraPos: SIMD3<Float>?
+    private var latestFusedRGB: RGBTrunkObservation?
     private var isFittingInFlight = false
     private var scanStartedAt: Date = Date()
     private var latestRayOrigin = SIMD3<Float>(0, 1.3, 0)
@@ -137,10 +150,12 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
         // Fuse IMU/INS gravity alignment + visual photogrammetry SLAM + LiDAR depth/mesh loop closure
         config.worldAlignment = .gravity
         config.isAutoFocusEnabled = true
-        if ARWorldTrackingConfiguration.supportsFrameSemantics(.smoothedSceneDepth) {
-            config.frameSemantics.insert(.smoothedSceneDepth)
-        } else if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
+        // Request RAW unsmoothed `.sceneDepth` first!
+        // Apple's `.smoothedSceneDepth` blurs sharp bark-to-sky depth discontinuities into 40–95 cm comet tails.
+        if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
             config.frameSemantics.insert(.sceneDepth)
+        } else if ARWorldTrackingConfiguration.supportsFrameSemantics(.smoothedSceneDepth) {
+            config.frameSemantics.insert(.smoothedSceneDepth)
         }
         if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
             config.sceneReconstruction = .mesh
@@ -173,6 +188,7 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
         pointCount = 0
         viewpointCount = 0
         walkedDistanceMeters = 0
+        latestRGBObservation = nil
         motionWarning = nil
         consecutiveInvalidAfterLock = 0
         smoothedBase = nil
@@ -203,29 +219,61 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
             self?.lastFitTime = 0
             self?.lastPoseTimestamp = 0
             self?.lastCameraTransform = nil
+            self?.lastFastMotionTimestamp = 0
             self?.trackingNormalSince = nil
             self?.lockedTargetAnchor = nil
+            self?.latestGroundY = nil
+            self?.latestTrunkRadiusMeters = nil
+            self?.trunkARAnchorID = nil
+            self?.lastTrunkAnchorTransform = nil
+            self?.recentRGBObservations.removeAll()
+            self?.rgbAnchorCameraPos = nil
+            self?.latestFusedRGB = nil
             self?.isFittingInFlight = false
         }
     }
 
     /// Snapshot current scan for Finish acceptance or on-demand 2D/3D review,
-    /// classifying every measured point into ASPRS Tree / Ground / LowVeg / Unclassified.
-    func snapshotCompletedScan() async -> CompletedLiDARScan {
+    /// classifying every measured point into ASPRS Tree / Ground / LowVeg / Unclassified
+    /// and capturing GPS, compass azimuth, distance, and RGB optical silhouette telemetry.
+    func snapshotCompletedScan(
+        location: CLLocation? = nil,
+        headingDegrees: Double? = nil
+    ) async -> CompletedLiDARScan {
         let fitSnapshot = currentFit
-        let points: [MeasuredPoint] = await withCheckedContinuation { cont in
+        let (points, fusedRGB, camPos): ([MeasuredPoint], RGBTrunkObservation?, SIMD3<Float>) = await withCheckedContinuation { cont in
             processingQueue.async { [weak self] in
                 let raw = self?.accumulator.allMeasuredPoints() ?? []
                 let classified = TrunkFittingEngine.classifyPoints(raw, using: fitSnapshot)
-                cont.resume(returning: classified)
+                cont.resume(returning: (classified, self?.latestFusedRGB, self?.latestRayOrigin ?? .zero))
             }
         }
+        let activeRGB = fitSnapshot.rgbObservation ?? fusedRGB
+        let camDist: Double? = {
+            if let base = fitSnapshot.stemBaseWorld, let axis = fitSnapshot.stemAxisWorld {
+                let target = base + axis * Float(fitSnapshot.actualMeasurementHeightMeters ?? 1.3)
+                return Double(hypot(target.x - camPos.x, target.z - camPos.z))
+            }
+            return activeRGB?.frontDepthMeters
+        }()
+        let validLoc = (location != nil && (location?.horizontalAccuracy ?? -1) >= 0) ? location : nil
+        let telemetry = LASWriter.FieldTelemetry(
+            latitude: validLoc?.coordinate.latitude,
+            longitude: validLoc?.coordinate.longitude,
+            gpsAccuracyMeters: validLoc.map { max(1.0, $0.horizontalAccuracy.rounded()) },
+            cameraAzimuthDegrees: headingDegrees.map { ($0.truncatingRemainder(dividingBy: 360.0) + 360.0).truncatingRemainder(dividingBy: 360.0) },
+            cameraDistanceToTrunkMeters: camDist,
+            rgbSilhouetteDiameterCm: activeRGB?.estimatedDiameterCm,
+            rgbSilhouetteConfidence: activeRGB?.confidence,
+            rgbEdgeSpanDegrees: activeRGB?.edgeSpanDegrees
+        )
         return CompletedLiDARScan(
             capturedAt: Date(),
             measuredPoints: points,
             fit: fitSnapshot,
             scanDurationSeconds: elapsedSeconds,
-            timeToFirstEstimateSeconds: timeToFirstEstimateSeconds
+            timeToFirstEstimateSeconds: timeToFirstEstimateSeconds,
+            telemetry: telemetry
         )
     }
 
@@ -247,6 +295,7 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
                 targetRayDirection: rayD,
                 targetFocusPoint: lockedAnchor,
                 cameraPositions: camPositions,
+                rgbObservation: self.latestFusedRGB,
                 heightMode: mode,
                 config: TrunkFittingEngine.Config(minFilterDiameterCm: minFilter)
             )
@@ -262,6 +311,41 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
     nonisolated func sessionShouldAttemptRelocalization(_ session: ARSession) -> Bool {
         // Keep unified world coordinate map if user briefly lowers phone or walks around a large tree
         true
+    }
+
+    nonisolated func session(_ session: ARSession, didUpdate anchors: [ARAnchor]) {
+        // If ARKit's visual-inertial SLAM adjusts our physical trunk ARAnchor during a lateral step / loop closure,
+        // apply that exact rigid delta to the accumulated cloud so rendered points stay glued to the real bark!
+        for anchor in anchors {
+            let anchorID = anchor.identifier
+            let newTransform = anchor.transform
+            processingQueue.async { [weak self] in
+                guard let self, self.trunkARAnchorID == anchorID else { return }
+                guard let prevTransform = self.lastTrunkAnchorTransform else {
+                    self.lastTrunkAnchorTransform = newTransform
+                    return
+                }
+                let prevPos = SIMD3<Float>(prevTransform.columns.3.x, prevTransform.columns.3.y, prevTransform.columns.3.z)
+                let newPos = SIMD3<Float>(newTransform.columns.3.x, newTransform.columns.3.y, newTransform.columns.3.z)
+                let shiftMeters = simd_distance(prevPos, newPos)
+                guard shiftMeters >= 0.015 && shiftMeters <= 0.45 else { return }
+
+                let delta = simd_mul(newTransform, prevTransform.inverse)
+                self.lastTrunkAnchorTransform = newTransform
+                self.accumulator.applyWorldTransform(delta)
+                if let prevAnchor = self.lockedTargetAnchor {
+                    let p4 = delta * SIMD4<Float>(prevAnchor.x, prevAnchor.y, prevAnchor.z, 1.0)
+                    self.lockedTargetAnchor = SIMD3<Float>(p4.x, p4.y, p4.z)
+                }
+                if let gy = self.latestGroundY {
+                    self.latestGroundY = gy + (newPos.y - prevPos.y)
+                }
+                let displayPts = self.accumulator.displayPoints(maxCount: 12_000)
+                Task { @MainActor [weak self] in
+                    self?.updatePointCloudOverlay(points: displayPts)
+                }
+            }
+        }
     }
 
     nonisolated func session(_ session: ARSession, didUpdate frame: ARFrame) {
@@ -322,9 +406,11 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
             }
             let settled = (timestamp - (self.trackingNormalSince ?? timestamp)) >= 0.35
 
-            // IMU-fused camera motion gate: measure angular & linear velocity between poses so fast whip-pans
-            // never smear depth frames across the unified 3D point cloud while walking around a tree!
-            var isMovingTooFast = false
+            // IMU-fused camera motion gate: Apple's raw sceneDepth lags camera.transform by ~50–70 ms during
+            // active side-steps or wrist pans. Pausing point fusion above ~24°/s or 0.50 m/s (+ 120 ms settle)
+            // eliminates mid-step lateral smearing so every viewpoint locks cleanly onto the bark!
+            var shouldPauseFusionForMotion = false
+            var showFastMotionWarning = false
             if let prevTransform = self.lastCameraTransform, self.lastPoseTimestamp > 0 {
                 let dt = timestamp - self.lastPoseTimestamp
                 if dt > 0.005 && dt < 0.5 {
@@ -339,10 +425,17 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
                     let angleRad = 2.0 * acos(dotClamped)
                     let angularSpeed = angleRad / dt
 
-                    if angularSpeed > 1.25 || linearSpeed > 1.65 {
-                        isMovingTooFast = true
+                    if angularSpeed > 0.42 || linearSpeed > 0.50 {
+                        shouldPauseFusionForMotion = true
+                        self.lastFastMotionTimestamp = timestamp
+                    }
+                    if angularSpeed > 0.95 || linearSpeed > 1.15 {
+                        showFastMotionWarning = true
                     }
                 }
+            }
+            if (timestamp - self.lastFastMotionTimestamp) < 0.12 {
+                shouldPauseFusionForMotion = true
             }
             self.lastCameraTransform = worldFromCamera
             self.lastPoseTimestamp = timestamp
@@ -367,7 +460,7 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
             // Always register camera travel path in world space so walk-around progress updates smoothly
             let vpIndex = self.accumulator.registerViewpoint(cameraPosition: camPos)
 
-            if !isMovingTooFast {
+            if !shouldPauseFusionForMotion {
                 let extracted = Self.unprojectDepthFrame(
                     depthMap: depthMap,
                     confidenceMap: confidenceMap,
@@ -377,16 +470,48 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
                     worldFromCamera: worldFromCamera,
                     viewpointIndex: vpIndex
                 )
-                self.accumulator.append(extracted)
+                // MLS-style 2D XZ Huber-ICP scan-to-map registration against existing bark points
+                // eliminates residual VIO translational drift when taking a step sideways!
+                self.accumulator.alignAndAppend(
+                    extracted,
+                    trunkCenterHint: self.lockedTargetAnchor,
+                    groundYHint: self.latestGroundY,
+                    trunkRadiusHint: self.latestTrunkRadiusMeters
+                )
+
+                // Real-time RGB-width + LiDAR-center-depth silhouette observation across 7 gravity-aligned bands (1.05–1.55 m)
+                if let capturedImage,
+                   let rgbObs = Self.extractRGBTrunkObservation(
+                       depthMap: depthMap,
+                       confidenceMap: confidenceMap,
+                       capturedImage: capturedImage,
+                       intrinsics: intrinsics,
+                       imageResolution: imageRes,
+                       worldFromCamera: worldFromCamera,
+                       groundY: self.latestGroundY,
+                       lockedAnchor: self.lockedTargetAnchor
+                   ) {
+                    if let prevCam = self.rgbAnchorCameraPos, simd_distance(prevCam, camPos) > 0.65 {
+                        self.recentRGBObservations.removeAll()
+                    }
+                    self.rgbAnchorCameraPos = camPos
+                    self.recentRGBObservations.append(rgbObs)
+                    if self.recentRGBObservations.count > 10 {
+                        self.recentRGBObservations.removeFirst(self.recentRGBObservations.count - 10)
+                    }
+                    self.latestFusedRGB = RGBTrunkSilhouetteEstimator.fuseTemporalObservations(self.recentRGBObservations)
+                }
             }
 
             let displayPts = self.accumulator.displayPoints(maxCount: 12_000)
             let totalCount = self.accumulator.pointCount
             let vpCount = self.accumulator.independentViewpointCount
             let walkedMeters = self.accumulator.walkedDistanceMeters
+            let fusedRGBSnapshot = self.latestFusedRGB
 
             // Refit asynchronously ~every 0.45s
             var newFit: TrunkFitResult?
+            var anchorToPlace: SIMD3<Float>?
             if !self.isFittingInFlight, totalCount >= 80, (timestamp - self.lastFitTime) >= 0.45 {
                 self.isFittingInFlight = true
                 self.lastFitTime = timestamp
@@ -401,11 +526,15 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
                     targetRayDirection: camForward,
                     targetFocusPoint: lockedAnchor,
                     cameraPositions: camPositions,
+                    rgbObservation: fusedRGBSnapshot,
                     heightMode: mode,
                     config: TrunkFittingEngine.Config(minFilterDiameterCm: minFilter)
                 )
-                // Once we have a valid trunk fit, lock/refine the world-space stem anchor so walking
-                // around the tree (even if the camera dips briefly over roots) stays locked on this tree!
+                if let gp = candidateFit.groundPointWorld {
+                    self.latestGroundY = gp.y
+                }
+                // Once we have a valid trunk fit, lock/refine the world-space stem anchor AND plant a physical
+                // ARAnchor on the trunk so ARKit SLAM loop-closure keeps our point cloud glued to the bark!
                 if candidateFit.isValid, let base = candidateFit.stemBaseWorld, let axis = candidateFit.stemAxisWorld {
                     let stemMid = base + axis * 1.1
                     if let prev = self.lockedTargetAnchor {
@@ -413,12 +542,18 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
                     } else {
                         self.lockedTargetAnchor = stemMid
                     }
+                    if let diamCm = candidateFit.diameterCm {
+                        self.latestTrunkRadiusMeters = Float(diamCm / 200.0)
+                    }
+                    if self.trunkARAnchorID == nil {
+                        anchorToPlace = stemMid
+                    }
                 }
                 newFit = candidateFit
                 self.isFittingInFlight = false
             }
 
-            let fastHint: String? = isMovingTooFast ? "Rör dig något lugnare för skarp sammanslagning." : nil
+            let fastHint: String? = showFastMotionWarning ? "Rör dig något lugnare för skarp sammanslagning." : nil
 
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -427,7 +562,20 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
                 self.pointCount = totalCount
                 self.viewpointCount = vpCount
                 self.walkedDistanceMeters = walkedMeters
+                self.latestRGBObservation = fusedRGBSnapshot
                 self.updatePointCloudOverlay(points: displayPts)
+                if let anchorPos = anchorToPlace, let session = self.arView?.session {
+                    var t = matrix_identity_float4x4
+                    t.columns.3 = SIMD4<Float>(anchorPos.x, anchorPos.y, anchorPos.z, 1.0)
+                    let arAnchor = ARAnchor(name: "rst.trunk", transform: t)
+                    session.add(anchor: arAnchor)
+                    let newID = arAnchor.identifier
+                    self.processingQueue.async { [weak self] in
+                        guard let self, self.trunkARAnchorID == nil else { return }
+                        self.trunkARAnchorID = newID
+                        self.lastTrunkAnchorTransform = t
+                    }
+                }
                 if let fit = newFit {
                     self.applyFitUpdate(fit)
                 }
@@ -685,6 +833,160 @@ final class LiDARScannerController: NSObject, ObservableObject, ARSessionDelegat
             }
         }
         return out
+    }
+
+    /// Extracts 7 gravity-aligned horizontal RGB/YCbCr + raw LiDAR scanline bands across 1.05–1.55 m
+    /// (independent of phone tilt or portrait/landscape orientation) and estimates optical trunk width + center depth.
+    private nonisolated static func extractRGBTrunkObservation(
+        depthMap: CVPixelBuffer,
+        confidenceMap: CVPixelBuffer?,
+        capturedImage: CVPixelBuffer,
+        intrinsics: simd_float3x3,
+        imageResolution: CGSize,
+        worldFromCamera: simd_float4x4,
+        groundY: Float?,
+        lockedAnchor: SIMD3<Float>?
+    ) -> RGBTrunkObservation? {
+        guard CVPixelBufferGetPlaneCount(capturedImage) >= 2 else { return nil }
+
+        CVPixelBufferLockBaseAddress(depthMap, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(depthMap, .readOnly) }
+        if let conf = confidenceMap { CVPixelBufferLockBaseAddress(conf, .readOnly) }
+        defer { if let conf = confidenceMap { CVPixelBufferUnlockBaseAddress(conf, .readOnly) } }
+        CVPixelBufferLockBaseAddress(capturedImage, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(capturedImage, .readOnly) }
+
+        let dW = CVPixelBufferGetWidth(depthMap)
+        let dH = CVPixelBufferGetHeight(depthMap)
+        guard let dBase = CVPixelBufferGetBaseAddress(depthMap), dW > 4, dH > 4 else { return nil }
+        let dStride = CVPixelBufferGetBytesPerRow(depthMap)
+        let cBase = confidenceMap.flatMap { CVPixelBufferGetBaseAddress($0) }
+        let cStride = confidenceMap.map { CVPixelBufferGetBytesPerRow($0) } ?? 0
+
+        guard let lumaPtr = CVPixelBufferGetBaseAddressOfPlane(capturedImage, 0)?.assumingMemoryBound(to: UInt8.self),
+              let chromaPtr = CVPixelBufferGetBaseAddressOfPlane(capturedImage, 1)?.assumingMemoryBound(to: UInt8.self) else {
+            return nil
+        }
+        let lumaW = CVPixelBufferGetWidthOfPlane(capturedImage, 0)
+        let lumaH = CVPixelBufferGetHeightOfPlane(capturedImage, 0)
+        let lumaStride = CVPixelBufferGetBytesPerRowOfPlane(capturedImage, 0)
+        let chromaW = CVPixelBufferGetWidthOfPlane(capturedImage, 1)
+        let chromaH = CVPixelBufferGetHeightOfPlane(capturedImage, 1)
+        let chromaStride = CVPixelBufferGetBytesPerRowOfPlane(capturedImage, 1)
+        guard lumaW > 16, lumaH > 16, chromaW > 8, chromaH > 8 else { return nil }
+
+        let fx = intrinsics[0][0]
+        let fy = intrinsics[1][1]
+        let cx = intrinsics[2][0]
+        let cy = intrinsics[2][1]
+        let imgW = Float(imageResolution.width)
+        let imgH = Float(imageResolution.height)
+        guard fx > 1, fy > 1, imgW > 1, imgH > 1 else { return nil }
+
+        let camPos = SIMD3<Float>(worldFromCamera.columns.3.x, worldFromCamera.columns.3.y, worldFromCamera.columns.3.z)
+        let camForward = simd_normalize(SIMD3<Float>(-worldFromCamera.columns.2.x, -worldFromCamera.columns.2.y, -worldFromCamera.columns.2.z))
+        let gravityUp = SIMD3<Float>(0, 1, 0)
+
+        // Aim direction toward target stem (or reticle forward) projected horizontally for gravity-perpendicular cross-trunk fan
+        let baseAimDir: SIMD3<Float> = {
+            if let anchor = lockedAnchor {
+                let v = anchor - camPos
+                if simd_length(v) > 0.45 { return simd_normalize(v) }
+            }
+            return camForward
+        }()
+        let horizForward = SIMD3<Float>(baseAimDir.x, 0, baseAimDir.z)
+        guard simd_length(horizForward) > 0.25 else { return nil }
+        let unitHorizFwd = simd_normalize(horizForward)
+        let worldRight = simd_normalize(simd_cross(unitHorizFwd, gravityUp))
+        let camFromWorld = worldFromCamera.inverse
+
+        // Estimate nominal target distance for computing world heights of the 7 horizontal scanlines
+        let nominalDist: Float = {
+            if let anchor = lockedAnchor {
+                let d = hypot(anchor.x - camPos.x, anchor.z - camPos.z)
+                if d >= 0.5 && d <= 4.6 { return d }
+            }
+            let midD = dBase.advanced(by: (dH / 2) * dStride).assumingMemoryBound(to: Float32.self)[dW / 2]
+            return (midD.isFinite && midD >= 0.5 && midD <= 4.6) ? midD : 2.5
+        }()
+
+        // 7 heights spanning 1.05..1.55 m above ground (when groundY is known), or ±0.25 m around camera aim height
+        let bandHeightsRelGround: [Double] = [1.05, 1.13, 1.21, 1.30, 1.38, 1.46, 1.55]
+        let baseY: Float = groundY ?? (camPos.y + baseAimDir.y * nominalDist - 1.30)
+
+        let sampleCount = 180
+        let halfSpanRad: Double = 24.0 * .pi / 180.0
+        var bands: [RGBHorizontalBand] = []
+        bands.reserveCapacity(bandHeightsRelGround.count)
+
+        for hRel in bandHeightsRelGround {
+            let worldY = baseY + Float(hRel)
+            let bandCenterWorld = SIMD3<Float>(
+                camPos.x + unitHorizFwd.x * nominalDist,
+                worldY,
+                camPos.z + unitHorizFwd.z * nominalDist
+            )
+            let bandCenterRay = simd_normalize(bandCenterWorld - camPos)
+
+            var samples: [RGBProfileSample] = []
+            samples.reserveCapacity(sampleCount)
+
+            for i in 0..<sampleCount {
+                let frac = Double(i) / Double(sampleCount - 1)
+                let ang = -halfSpanRad + frac * (2.0 * halfSpanRad)
+                // Horizontal ray sweep strictly perpendicular to gravity!
+                let rayWorld = simd_normalize(
+                    bandCenterRay * Float(cos(ang)) + worldRight * Float(sin(ang))
+                )
+                let rayCam4 = camFromWorld * SIMD4<Float>(rayWorld.x, rayWorld.y, rayWorld.z, 0.0)
+                let zCam = -rayCam4.z
+                guard zCam > 0.1 else { continue }
+                let px = (rayCam4.x / zCam) * fx + cx
+                let py = (-rayCam4.y / zCam) * fy + cy
+                let u = px / imgW
+                let v = py / imgH
+                guard u >= 0.01 && u <= 0.99 && v >= 0.01 && v <= 0.99 else { continue }
+
+                let lx = min(lumaW - 1, max(0, Int(u * Float(lumaW))))
+                let ly = min(lumaH - 1, max(0, Int(v * Float(lumaH))))
+                let chX = min(chromaW - 1, max(0, Int(u * Float(chromaW))))
+                let chY = min(chromaH - 1, max(0, Int(v * Float(chromaH))))
+
+                let yVal = Float(lumaPtr[ly * lumaStride + lx])
+                let cbVal = Float(chromaPtr[chY * chromaStride + chX * 2]) - 128.0
+                let crVal = Float(chromaPtr[chY * chromaStride + chX * 2 + 1]) - 128.0
+
+                let dx = min(dW - 1, max(0, Int(u * Float(dW))))
+                let dy = min(dH - 1, max(0, Int(v * Float(dH))))
+                let depthVal = dBase.advanced(by: dy * dStride).assumingMemoryBound(to: Float32.self)[dx]
+                let confRaw = cBase?.advanced(by: dy * cStride).assumingMemoryBound(to: UInt8.self)[dx] ?? 2
+                let conf = DepthConfidence(rawValue: confRaw) ?? .low
+
+                samples.append(RGBProfileSample(
+                    angleRad: ang,
+                    luma: yVal,
+                    cb: cbVal,
+                    cr: crVal,
+                    depthMeters: depthVal,
+                    confidence: conf
+                ))
+            }
+
+            if samples.count >= 45 {
+                bands.append(RGBHorizontalBand(
+                    heightMeters: hRel,
+                    centerRayWorld: bandCenterRay,
+                    rightAxisWorld: worldRight,
+                    samples: samples
+                ))
+            }
+        }
+
+        return RGBTrunkSilhouetteEstimator.estimate(
+            bands: bands,
+            cameraPositionWorld: camPos
+        )
     }
 
     // MARK: - Live World-Registered Point Cloud + Mandatory Virtual Cylinder & Measurement Ring

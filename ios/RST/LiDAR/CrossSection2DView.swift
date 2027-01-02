@@ -329,6 +329,7 @@ struct CrossSection2DView: View {
             let metaURL = try await sessionCache.writeWorkingMetadata(
                 fit: scan.fit,
                 pointCount: scan.measuredPoints.count,
+                telemetry: scan.telemetry,
                 filename: "SkyddsvardaTrad_LiDAR_\(stamp)_metadata.json"
             )
             lasExportURL = lasURL

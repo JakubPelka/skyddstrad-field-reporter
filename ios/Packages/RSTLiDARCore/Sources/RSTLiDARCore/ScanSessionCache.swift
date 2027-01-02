@@ -44,10 +44,15 @@ public actor ScanSessionCache {
         return url
     }
 
-    public func writeWorkingMetadata(fit: TrunkFitResult, pointCount: Int, filename: String) throws -> URL {
+    public func writeWorkingMetadata(
+        fit: TrunkFitResult,
+        pointCount: Int,
+        telemetry: LASWriter.FieldTelemetry? = nil,
+        filename: String
+    ) throws -> URL {
         let fm = FileManager.default
         try fm.createDirectory(at: currentSessionDirectory, withIntermediateDirectories: true)
-        let data = try LASWriter.encodeMetadataJSON(fit: fit, pointCount: pointCount)
+        let data = try LASWriter.encodeMetadataJSON(fit: fit, pointCount: pointCount, telemetry: telemetry)
         let url = currentSessionDirectory.appendingPathComponent(filename)
         try data.write(to: url, options: .atomic)
         return url
